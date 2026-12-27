@@ -1503,6 +1503,11 @@ class ProgramWorkspace:
                         program_id = sha256(f"{effective_loc}:{project_name}".encode("utf-8")).hexdigest()[:32]
             else:
                 program_id = uuid4().hex
+            try:
+                self._consume_decompile_seal(program_id, project_key, honour=False)
+            except BaseException:
+                context.__exit__(*sys.exc_info())
+                raise
             session_source = source if source is not None else {"binary_path": str(binary_path)}
             session_fat_arch = None if resolved is None else resolved.fat_arch
             session_name = self._derive_program_name(_extract_program_name(_program_of(api)), session_source, project_name, binary_path=binary)
@@ -1602,6 +1607,11 @@ class ProgramWorkspace:
                 )
             except FileNotFoundError as error:
                 raise WorkspaceError(f"可恢复的程序会话不存在：{program_id}") from error
+            try:
+                self._consume_decompile_seal(resolved_id, project_key, honour=True)
+            except BaseException:
+                context.__exit__(*sys.exc_info())
+                raise
             restored_name = self._derive_program_name(_extract_program_name(_program_of(api)) or manifest_name, source, project_name)
             _, should_prewarm = self._register_opened_program(resolved_id, None, context, api, project_key, fat_arch, source, restored_name)
             if should_prewarm:
@@ -1831,6 +1841,8 @@ class ProgramWorkspace:
                 self._invalidate_objc_caches(resolved_id, refresh_objc_state=False)
                 if is_dirty:
                     self.runtime.save(rec.api)
+                seal_path = self.decompile_cache_path(resolved_id)
+                seal_gen = search_index.get_program_generation(resolved_id)
                 with self._lock:
                     del self._programs[resolved_id]
                     if not evict:
@@ -1838,6 +1850,8 @@ class ProgramWorkspace:
                     self._clear_program_state_locked(resolved_id)
                 self._invoke_close_hook(resolved_id)
                 rec.context.__exit__(None, None, None)
+                if not is_dirty and seal_path is not None:
+                    decompile_cache.seal_decompile_cache(seal_path, seal_gen)
         finally:
             with self._lock:
                 self._closing_program_ids.discard(resolved_id)
@@ -2060,24 +2074,56 @@ class ProgramWorkspace:
     def decompile_cache_path(self, program_id: str) -> Path | None:
         return self._sidecar_path(program_id, ".mcp_decomp.sqlite3")
 
+    def _fail_closed_invalidate_decompile_path(self, decomp_path: Path) -> None:
+        try:
+            had_db = (
+                decomp_path.exists()
+                or decomp_path.is_symlink()
+                or Path(f"{decomp_path}-wal").exists()
+                or Path(f"{decomp_path}-shm").exists()
+            )
+        except OSError:
+            had_db = True
+        if not decompile_cache.invalidate_decompile_cache(decomp_path) and had_db:
+            if not decompile_cache.quarantine_decompile_cache(decomp_path):
+                raise WorkspaceError(
+                    "无法失效或隔离程序的磁盘反编译缓存，拒绝继续提交可能导致陈旧缓存重新生效的保存"
+                )
+
+    def _consume_decompile_seal(
+        self,
+        program_id: str,
+        project_key: tuple[str, str],
+        *,
+        honour: bool,
+    ) -> None:
+        loc, name = project_key
+        if not loc or loc == "None" or not name:
+            return
+        decomp_path = Path(loc) / f"{name}.mcp_decomp.sqlite3"
+        try:
+            has_any = (
+                decomp_path.exists()
+                or decomp_path.is_symlink()
+                or Path(f"{decomp_path}-wal").exists()
+                or Path(f"{decomp_path}-shm").exists()
+            )
+        except OSError:
+            has_any = True
+        if not has_any:
+            return
+        if honour:
+            floor = decompile_cache.consume_decompile_seal(decomp_path)
+            if floor is not None:
+                search_index.seed_program_generation(program_id, floor)
+                return
+        self._fail_closed_invalidate_decompile_path(decomp_path)
+
     def invalidate_decompile_cache(self, program_id: str) -> None:
         program_id = self._resolve_open_id(program_id)
         self._artifact_cache.clear_prefix(program_id, "decompile:")
         if (decomp_path := self.decompile_cache_path(program_id)) is not None:
-            try:
-                had_db = (
-                    decomp_path.exists()
-                    or decomp_path.is_symlink()
-                    or Path(f"{decomp_path}-wal").exists()
-                    or Path(f"{decomp_path}-shm").exists()
-                )
-            except OSError:
-                had_db = True
-            if not decompile_cache.invalidate_decompile_cache(decomp_path) and had_db:
-                if not decompile_cache.quarantine_decompile_cache(decomp_path):
-                    raise WorkspaceError(
-                        "无法失效或隔离程序的磁盘反编译缓存，拒绝继续提交可能导致陈旧缓存重新生效的保存"
-                    )
+            self._fail_closed_invalidate_decompile_path(decomp_path)
 
     def memory_mirror_path(self, program_id: str) -> Path | None:
         return self._sidecar_path(program_id, ".mcp_mem.bin")
@@ -2240,6 +2286,8 @@ class ProgramWorkspace:
         with self._lock:
             self._materialized_seed_entries.setdefault(program_id, set()).add(seed.entry)
         self._artifact_cache.pop_key((program_id, "functions_index"))
+        self.invalidate_decompile_cache(program_id)
+        search_index.bump_program_generation(program_id)
         upsert_fn = getattr(search_index, "upsert_function", None) or getattr(search_index, "insert_function", None)
         if (db_path := self.search_index_path(program_id)) is not None and db_path.is_file() and callable(upsert_fn):
             with self.search_index_lock(program_id):

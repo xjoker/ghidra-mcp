@@ -374,6 +374,133 @@ def _is_trusted_meta(
     )
 
 
+def _sealable_generation(conn: sqlite3.Connection, canon_key: str) -> tuple[int, int] | None:
+    schema_ver, last_gen, epoch, invalidated = _read_full_meta_state(conn)
+    if invalidated:
+        return None
+    if not _is_trusted_meta(
+        schema_ver,
+        last_gen,
+        epoch,
+        min_trusted_epoch=_get_min_trusted_epoch(canon_key),
+    ):
+        return None
+    assert last_gen is not None
+    return last_gen, epoch
+
+
+def seal_decompile_cache(db_path: Path | None, generation: int) -> bool:
+    """在干净关闭程序后为当前代次的磁盘反编译缓存写入一次性 clean_generation 封签。"""
+
+    if db_path is None or not _is_valid_generation(generation):
+        return False
+    req_gen = int(generation)
+    canon_key = _canonical_path_key(db_path)
+    if _is_marked_untrusted(canon_key) or _has_persistent_untrusted_marker(db_path):
+        return False
+    try:
+        if not db_path.is_file():
+            return False
+    except OSError:
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        path_key = str(db_path)
+        with _write_lock_for(path_key):
+            if _is_marked_untrusted(canon_key) or _has_persistent_untrusted_marker(db_path):
+                return False
+            conn = _get_connection(db_path, create=False)
+            if conn is None:
+                return False
+            sealable = _sealable_generation(conn, canon_key)
+            if sealable is None or sealable[0] != req_gen:
+                return False
+            _, epoch = sealable
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, int_value) VALUES ('clean_generation', ?)",
+                (req_gen,),
+            )
+            conn.commit()
+            _evict_thread_connection(db_path)
+            _observe_trusted_epoch(canon_key, epoch)
+            return True
+    except Exception:
+        try:
+            if conn is not None and conn.in_transaction:
+                conn.rollback()
+        except Exception:
+            pass
+        _evict_thread_connection(db_path)
+        _LOGGER.debug("封签磁盘反编译缓存失败 (%s)", db_path, exc_info=True)
+        return False
+
+
+def consume_decompile_seal(db_path: Path | None) -> int | None:
+    """消费并持久化删除一次性 clean_generation 封签；有效时返回可信代次下限，否则返回 None。"""
+
+    if db_path is None:
+        return None
+    canon_key = _canonical_path_key(db_path)
+    if _is_marked_untrusted(canon_key) or _has_persistent_untrusted_marker(db_path):
+        return None
+    try:
+        if not db_path.is_file():
+            return None
+    except OSError:
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        path_key = str(db_path)
+        with _write_lock_for(path_key):
+            if _is_marked_untrusted(canon_key) or _has_persistent_untrusted_marker(db_path):
+                return None
+            conn = _get_connection(db_path, create=False)
+            if conn is None:
+                return None
+            try:
+                row = conn.execute(
+                    "SELECT int_value FROM meta WHERE key = 'clean_generation'"
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return None
+            if row is None or len(row) != 1:
+                return None
+            row_val = row[0]
+            sealable = _sealable_generation(conn, canon_key)
+            try:
+                conn.execute("PRAGMA synchronous = FULL")
+                conn.execute("DELETE FROM meta WHERE key = 'clean_generation'")
+                conn.commit()
+            except Exception:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    pass
+                _evict_thread_connection(db_path)
+                quarantine_decompile_cache(db_path)
+                _LOGGER.debug("持久化删除磁盘反编译缓存封签失败，已隔离 (%s)", db_path, exc_info=True)
+                return None
+            try:
+                conn.execute("PRAGMA synchronous = NORMAL")
+            except Exception:
+                pass
+            _evict_thread_connection(db_path)
+            if _is_marked_untrusted(canon_key) or _has_persistent_untrusted_marker(db_path):
+                return None
+            if sealable is None:
+                return None
+            last_gen, epoch = sealable
+            if isinstance(row_val, int) and not isinstance(row_val, bool) and row_val == last_gen:
+                _observe_trusted_epoch(canon_key, epoch)
+                return last_gen
+            return None
+    except Exception:
+        _evict_thread_connection(db_path)
+        _LOGGER.debug("消费磁盘反编译缓存封签失败 (%s)", db_path, exc_info=True)
+        return None
+
+
 def _compress(c_text: str) -> tuple[bytes, str]:
     raw = c_text.encode("utf-8")
     if _zstd is not None:
@@ -478,6 +605,7 @@ def invalidate_decompile_cache(db_path: Path | None) -> bool:
             else:
                 conn.execute("DELETE FROM entries")
             conn.execute(_META_SCHEMA_SQL)
+            conn.execute("DELETE FROM meta WHERE key = 'clean_generation'")
             conn.executemany(
                 "INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)",
                 (
@@ -528,6 +656,7 @@ def _purge_stale_or_untrusted_db(db_path: Path, incoming_gen: int | None) -> Non
             else:
                 conn.execute("DELETE FROM entries")
             conn.execute(_META_SCHEMA_SQL)
+            conn.execute("DELETE FROM meta WHERE key = 'clean_generation'")
             if incoming_gen is not None and trusted:
                 meta_rows: tuple[tuple[str, int], ...] = (
                     ("schema_version", _CACHE_SCHEMA_VERSION),
@@ -695,6 +824,7 @@ def put_cached_decompile(
                     write_epoch,
                 ),
             )
+            conn.execute("DELETE FROM meta WHERE key = 'clean_generation'")
             if not (trusted and not invalidated and last_gen == req_gen and meta_epoch == write_epoch):
                 conn.executemany(
                     "INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)",

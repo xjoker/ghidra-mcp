@@ -147,6 +147,11 @@ def bump_program_generation(program_id: str) -> int:
 def get_program_generation(program_id: str) -> int:
     with _PROGRAM_GEN_LOCK:
         return _PROGRAM_GENERATIONS.get(program_id, 0)
+def seed_program_generation(program_id: str, floor: int) -> int:
+    with _PROGRAM_GEN_LOCK:
+        next_gen = max(_PROGRAM_GENERATIONS.get(program_id, 0), int(floor))
+        _PROGRAM_GENERATIONS[program_id] = next_gen
+        return next_gen
 
 def _get_ro_connection(db_path: Path) -> sqlite3.Connection:
     stat, path_str = db_path.stat(), str(Path(db_path))

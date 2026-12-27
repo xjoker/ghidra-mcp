@@ -900,8 +900,9 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 raise ToolInputError("end_address 必须与起始地址在同一地址空间且不小于起始地址")
 
         payload: dict[str, Any] | None = None
-        if resolved_end is None and (helper := _load_fast_listing_helper()) is not None:
-            if (raw := _safe_call(helper, "exportInstructionsPageJson", program, requested, int(offset), int(limit))) is not None:
+        if (resolved_end is None or requested is not None) and (helper := _load_fast_listing_helper()) is not None:
+            bounds = (requested,) if resolved_end is None else (requested, resolved_end)
+            if (raw := _safe_call(helper, "exportInstructionsPageJson", program, *bounds, int(offset), int(limit))) is not None:
                 try:
                     parsed = json.loads(str(raw))
                     payload = parsed if isinstance(parsed, dict) else None

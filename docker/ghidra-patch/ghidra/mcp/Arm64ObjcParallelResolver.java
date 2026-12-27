@@ -276,7 +276,7 @@ public final class Arm64ObjcParallelResolver {
 			}
 			String tag = "objc_msgSend: " + rc.selector;
 			String existing = cu.getComment(CommentType.EOL);
-			if (existing != null && existing.contains(rc.selector)) {
+			if (hasSelectorComment(existing, rc.selector)) {
 				lastAppliedOffset = rc.callOffset;
 				continue;
 			}
@@ -291,6 +291,28 @@ public final class Arm64ObjcParallelResolver {
 		}
 
 		return buildStatsMap(resolved, scannedFunctions, true, skippedLargeFunctions);
+	}
+
+	static boolean hasSelectorComment(String existing, String selector) {
+		if (existing == null || existing.isBlank() || selector == null || selector.isEmpty()) {
+			return false;
+		}
+		String fullTag = "objc_msgSend: " + selector;
+		int start = 0;
+		int len = existing.length();
+		while (start <= len) {
+			int sep = existing.indexOf('|', start);
+			int end = (sep < 0) ? len : sep;
+			String segment = existing.substring(start, end).trim();
+			if (segment.equals(fullTag) || segment.equals(selector)) {
+				return true;
+			}
+			if (sep < 0) {
+				break;
+			}
+			start = sep + 1;
+		}
+		return false;
 	}
 
 	private static void shutdownAndAwaitTermination(ExecutorService pool) {

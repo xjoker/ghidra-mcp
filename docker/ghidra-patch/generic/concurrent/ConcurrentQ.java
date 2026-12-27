@@ -334,10 +334,13 @@ public class ConcurrentQ<I, R> {
 			while (iterator.hasNext()) {
 				I next = iterator.next();
 
-				if (!queue.offer(next)) {
+				while (!queue.offer(next)) {
 					// must be full...wait until space is available
+					if (tracker.isDone()) {
+						throw new IllegalStateException(
+							"Queue rejected item while no tasks are in progress");
+					}
 					tracker.waitForNext();
-					queue.offer(next);
 				}
 
 				tracker.itemsAdded(1);

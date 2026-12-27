@@ -589,6 +589,40 @@ class _IbrScanTruncated(Exception):
         self.found = found
 
 
+def _ibr_scan(
+    program: Any,
+    function: Any,
+    *,
+    deadline: float | None = None,
+    truncated_out: list[bool] | None = None,
+) -> list[str]:
+    from .listing import _load_fast_listing_helper
+
+    helper = _load_fast_listing_helper()
+    if helper is not None:
+        budget_ms = -1 if deadline is None else max(0, int((deadline - time.monotonic()) * 1000))
+        raw = _safe_call(
+            helper,
+            "findUnresolvedIndirectJumps",
+            program,
+            function,
+            max(1, int(_INDIRECT_JUMP_WARN_MAX_SCAN_INSNS)),
+            int(budget_ms),
+        )
+        if raw is not None:
+            try:
+                rows = [str(x) for x in raw]
+            except TypeError:
+                rows = []
+            if rows and rows[0] in {"0", "1"}:
+                if rows[0] == "1" and truncated_out is not None:
+                    truncated_out.append(True)
+                return rows[1:]
+    return _find_unresolved_indirect_jumps(
+        program, function, deadline=deadline, truncated_out=truncated_out
+    )
+
+
 def _find_unresolved_indirect_jumps(
     program: Any,
     function: Any,
@@ -2321,7 +2355,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         def _scan_ibr() -> tuple[str, ...]:
             flags: list[bool] = []
             found = tuple(
-                _find_unresolved_indirect_jumps(
+                _ibr_scan(
                     program, function, deadline=deadline, truncated_out=flags
                 )
             )

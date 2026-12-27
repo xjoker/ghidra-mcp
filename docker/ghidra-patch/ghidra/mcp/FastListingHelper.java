@@ -192,20 +192,58 @@ public final class FastListingHelper {
     public static String exportInstructionsPageJson(
             Program program, Address startAddr, int offset, int limit) {
         if (program == null) {
-            return "{\"effective_address\":null,\"exact_start\":null,\"skipped_bytes\":null,\"next_address\":null,\"instructions\":[]}";
+            return emptyPageJson(null);
         }
         Listing listing = program.getListing();
         InstructionIterator iter =
                 (startAddr == null)
                         ? listing.getInstructions(true)
                         : listing.getInstructions(startAddr, true);
+        return exportInstructionsPageJsonInternal(iter, startAddr, offset, limit);
+    }
 
-        if (!iter.hasNext()) {
-            StringBuilder empty = new StringBuilder(120);
-            empty.append("{\"effective_address\":null,\"exact_start\":");
-            empty.append(startAddr == null ? "null" : "false");
-            empty.append(",\"skipped_bytes\":null,\"next_address\":null,\"instructions\":[]}");
-            return empty.toString();
+    /**
+     * Ranged paged instruction export matching instructions_list contract for
+     * bounded {@code [startAddr, endAddr]} queries in a single JNI call.
+     */
+    public static String exportInstructionsPageJson(
+            Program program, Address startAddr, Address endAddr, int offset, int limit) {
+        if (program == null) {
+            return emptyPageJson(null);
+        }
+        if (endAddr == null) {
+            return exportInstructionsPageJson(program, startAddr, offset, limit);
+        }
+        Listing listing = program.getListing();
+        InstructionIterator iter;
+        if (startAddr != null) {
+            if (!startAddr.getAddressSpace().equals(endAddr.getAddressSpace())
+                    || startAddr.compareTo(endAddr) > 0) {
+                return emptyPageJson(startAddr);
+            }
+            iter = listing.getInstructions(new AddressSet(startAddr, endAddr), true);
+        } else {
+            Address minAddr = endAddr.getAddressSpace().getMinAddress();
+            if (minAddr == null || minAddr.compareTo(endAddr) > 0) {
+                return emptyPageJson(null);
+            }
+            iter = listing.getInstructions(new AddressSet(minAddr, endAddr), true);
+        }
+        return exportInstructionsPageJsonInternal(iter, startAddr, offset, limit);
+    }
+
+    private static String emptyPageJson(Address startAddr) {
+        StringBuilder empty = new StringBuilder(120);
+        empty.append("{\"effective_address\":null,\"exact_start\":");
+        empty.append(startAddr == null ? "null" : "false");
+        empty.append(",\"skipped_bytes\":null,\"next_address\":null,\"instructions\":[]}");
+        return empty.toString();
+    }
+
+    private static String exportInstructionsPageJsonInternal(
+            InstructionIterator iter, Address startAddr, int offset, int limit) {
+        if (iter == null || !iter.hasNext()) {
+            return emptyPageJson(startAddr);
         }
 
         Instruction first = iter.next();
@@ -283,6 +321,74 @@ public final class FastListingHelper {
         appendJsonString(sb, nextAddress);
         sb.append('}');
         return sb.toString();
+    }
+
+    /**
+     * Scans instructions in {@code function.getBody()} inside the JVM for computed jumps
+     * with no resolved flow targets.
+     *
+     * @return array where {@code [0]} is {@code "1"} if truncated by {@code maxScan} or
+     *         {@code budgetMillis} (else {@code "0"}), followed by deduplicated jump addresses.
+     */
+    public static String[] findUnresolvedIndirectJumps(
+            Program program, Function function, int maxScan, long budgetMillis) {
+        List<String> out = new ArrayList<>();
+        out.add("0");
+        if (program == null || function == null) {
+            return out.toArray(new String[0]);
+        }
+        Listing listing = program.getListing();
+        AddressSetView body = function.getBody();
+        if (listing == null || body == null || body.isEmpty()) {
+            return out.toArray(new String[0]);
+        }
+        int safeMaxScan = Math.max(1, maxScan);
+        long startNanos = System.nanoTime();
+        long budgetNanos =
+                (budgetMillis >= 0L)
+                        ? Math.min(budgetMillis, Long.MAX_VALUE / 1_000_000L) * 1_000_000L
+                        : -1L;
+        Set<String> seen = new HashSet<>();
+        InstructionIterator it = listing.getInstructions(body, true);
+        int idx = 0;
+        while (it.hasNext()) {
+            if (idx >= safeMaxScan
+                    || (budgetNanos >= 0L
+                            && (idx & 0x3FF) == 0
+                            && (System.nanoTime() - startNanos) >= budgetNanos)) {
+                out.set(0, "1");
+                break;
+            }
+            Instruction insn = it.next();
+            idx++;
+            if (insn == null) {
+                continue;
+            }
+            FlowType flow = insn.getFlowType();
+            if (flow == null || !flow.isJump() || !flow.isComputed()) {
+                continue;
+            }
+            Address[] flows = insn.getFlows();
+            boolean hasTarget = false;
+            if (flows != null) {
+                for (Address target : flows) {
+                    if (target != null) {
+                        hasTarget = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasTarget) {
+                Address addr = insn.getAddress();
+                if (addr != null) {
+                    String addrStr = addr.toString();
+                    if (!addrStr.isEmpty() && seen.add(addrStr)) {
+                        out.add(addrStr);
+                    }
+                }
+            }
+        }
+        return out.toArray(new String[0]);
     }
 
     /**

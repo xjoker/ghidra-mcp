@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import ghidra.program.model.address.AddressSpace;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionManager;
@@ -114,6 +115,8 @@ public final class Arm64ParallelConstRefEngine {
 	private static final Pattern SIZE_FIELD_PATTERN = Pattern.compile("\"size\"\\s*:\\s*(\\d+)");
 	private static final Pattern OFFSET_FIELD_PATTERN =
 		Pattern.compile("\"file_offset\"\\s*:\\s*(\\d+)");
+	private static final Pattern SPACE_FIELD_PATTERN =
+		Pattern.compile("\"space_name\"\\s*:\\s*\"([^\"]+)\"");
 
 	private Arm64ParallelConstRefEngine() {
 	}
@@ -153,6 +156,7 @@ public final class Arm64ParallelConstRefEngine {
 		int size = 0;
 		boolean hasIndirectSlots = false;
 		boolean hasIndexedWrites = false;
+		boolean incomplete = false;
 		long[] uncertainFroms = new long[0];
 		long[] uncertainStarts = new long[0];
 		long[] uncertainEnds = new long[0];
@@ -173,9 +177,7 @@ public final class Arm64ParallelConstRefEngine {
 
 		void addUncertainWriteSpan(long from, long spanStart, long spanEnd) {
 			long lo = spanStart & ADDR_MASK;
-			long hi = (Long.compareUnsigned(spanEnd, ADDR_MASK) > 0)
-				? (ADDR_MASK + 1L)
-				: (spanEnd & ADDR_MASK);
+			long hi = normalizeUncertainSpanEnd(spanStart, spanEnd);
 			if (Long.compareUnsigned(hi, lo) <= 0) {
 				return;
 			}
@@ -349,6 +351,7 @@ public final class Arm64ParallelConstRefEngine {
 		List<EdgeChunk> chunks = new ArrayList<>();
 		boolean hasIndirectSlots = false;
 		boolean hasIndexedWrites = false;
+		boolean anyIncomplete = false;
 
 		if (!slices.isEmpty()) {
 			try (FileChannel channel = FileChannel.open(binPath, StandardOpenOption.READ)) {
@@ -382,6 +385,9 @@ public final class Arm64ParallelConstRefEngine {
 						}
 						if (chunk.hasIndexedWrites) {
 							hasIndexedWrites = true;
+						}
+						if (chunk.incomplete) {
+							anyIncomplete = true;
 						}
 						if (chunk.size > 0 || chunk.uncertainSize > 0) {
 							chunks.add(chunk);
@@ -423,6 +429,7 @@ public final class Arm64ParallelConstRefEngine {
 									);
 									if (chunk.hasIndirectSlots
 										|| chunk.hasIndexedWrites
+										|| chunk.incomplete
 										|| chunk.size > 0
 										|| chunk.uncertainSize > 0) {
 										workerChunks.add(chunk);
@@ -443,6 +450,9 @@ public final class Arm64ParallelConstRefEngine {
 								}
 								if (chunk.hasIndexedWrites) {
 									hasIndexedWrites = true;
+								}
+								if (chunk.incomplete) {
+									anyIncomplete = true;
 								}
 								if (chunk.size > 0 || chunk.uncertainSize > 0) {
 									chunks.add(chunk);
@@ -497,7 +507,7 @@ public final class Arm64ParallelConstRefEngine {
 			return new long[] { 0L, 0L };
 		}
 
-		int flags = FLAG_AARCH64_COMPLETE
+		int flags = (anyIncomplete ? 0 : FLAG_AARCH64_COMPLETE)
 			| (hasIndirectSlots ? FLAG_HAS_INDIRECT_SLOTS : 0)
 			| (hasIndexedWrites ? FLAG_HAS_INDEXED_WRITES : 0);
 		writeCsrAtomic(outPath, flags, toCsr, fromCsr);
@@ -533,14 +543,28 @@ public final class Arm64ParallelConstRefEngine {
 
 	private static List<MirrorBlock> loadMirrorBlocks(Program program, Path metaPath)
 		throws IOException {
+		String defaultSpaceName = null;
 		Map<Long, MemoryBlock> progBlocksByStart = new HashMap<>();
 		if (program != null) {
+			if (program.getAddressFactory() != null
+				&& program.getAddressFactory().getDefaultAddressSpace() != null) {
+				defaultSpaceName = program.getAddressFactory().getDefaultAddressSpace().getName();
+			}
 			Memory memory = program.getMemory();
 			if (memory != null) {
 				for (MemoryBlock blk : memory.getBlocks()) {
-					if (blk != null && blk.getStart() != null) {
-						progBlocksByStart.put(blk.getStart().getOffset(), blk);
+					if (blk == null || blk.getStart() == null || blk.isOverlay()) {
+						continue;
 					}
+					AddressSpace space = blk.getStart().getAddressSpace();
+					if (space != null && space.isOverlaySpace()) {
+						continue;
+					}
+					if (defaultSpaceName != null && space != null
+						&& !defaultSpaceName.equals(space.getName())) {
+						continue;
+					}
+					progBlocksByStart.put(blk.getStart().getOffset(), blk);
 				}
 			}
 		}
@@ -567,7 +591,20 @@ public final class Arm64ParallelConstRefEngine {
 			if (!sm.find() || !zm.find() || !om.find()) {
 				continue;
 			}
-			long start = parseHexAddress(sm.group(1));
+			String rawStart = sm.group(1).trim();
+			if (rawStart.contains("::")) {
+				continue;
+			}
+			String spaceName = extractSpaceName(rawStart, body);
+			if (!spaceName.isEmpty()) {
+				if (spaceName.toLowerCase(Locale.ROOT).contains("overlay")) {
+					continue;
+				}
+				if (defaultSpaceName != null && !defaultSpaceName.equals(spaceName)) {
+					continue;
+				}
+			}
+			long start = parseHexAddress(rawStart);
 			long size = Long.parseLong(zm.group(1));
 			long fileOffset = Long.parseLong(om.group(1));
 			if (size <= 0 || fileOffset < 0) {
@@ -579,6 +616,21 @@ public final class Arm64ParallelConstRefEngine {
 			result.add(new MirrorBlock(start, size, fileOffset, executable, pointerSlot));
 		}
 		return result;
+	}
+
+	private static String extractSpaceName(String rawStart, String blockJsonBody) {
+		Matcher spm = SPACE_FIELD_PATTERN.matcher(blockJsonBody);
+		if (spm.find()) {
+			String sp = spm.group(1).trim();
+			if (!sp.isEmpty()) {
+				return sp;
+			}
+		}
+		int colon = rawStart.lastIndexOf(':');
+		if (colon > 0) {
+			return rawStart.substring(0, colon).trim();
+		}
+		return "";
 	}
 
 	private static boolean isPointerSlotBlock(String blockName) {
@@ -694,7 +746,8 @@ public final class Arm64ParallelConstRefEngine {
 		long readStartInBlock = Math.max(0L, slice.startOffsetInBlock - warmupBytes);
 		long readFileOffset = slice.block.fileOffset + readStartInBlock;
 		long readLen = slice.endOffsetInBlock - readStartInBlock;
-		if (readLen <= 0 || readFileOffset + readLen > fileSize) {
+		if (readLen <= 0 || readFileOffset < 0 || readFileOffset + readLen > fileSize) {
+			out.incomplete = true;
 			return out;
 		}
 
@@ -717,6 +770,7 @@ public final class Arm64ParallelConstRefEngine {
 			readBuf.limit(chunkLen);
 			int got = readFullyAt(channel, readBuf, readFileOffset + bytesProcessed);
 			if (got < 4) {
+				out.incomplete = true;
 				break;
 			}
 			int insnCount = got >>> 2;
@@ -1334,6 +1388,7 @@ public final class Arm64ParallelConstRefEngine {
 			}
 			bytesProcessed += got;
 			if (got < chunkLen) {
+				out.incomplete = true;
 				break;
 			}
 		}
@@ -1449,6 +1504,19 @@ public final class Arm64ParallelConstRefEngine {
 		}
 	}
 
+	private static long normalizeUncertainSpanEnd(long spanStart, long spanEnd) {
+		if (spanEnd == spanStart) {
+			return spanStart & ADDR_MASK;
+		}
+		if (spanEnd != 0L && Long.compareUnsigned(spanEnd, spanStart) < 0) {
+			return spanStart & ADDR_MASK;
+		}
+		long lo = spanStart & ADDR_MASK;
+		long len = spanEnd - spanStart;
+		long maxLen = (ADDR_MASK + 1L) - lo;
+		return (Long.compareUnsigned(len, maxLen) >= 0) ? (ADDR_MASK + 1L) : (lo + len);
+	}
+
 	private static int coalesceUncertainSpans(
 		long[] froms, long[] starts, long[] ends, int count
 	) {
@@ -1458,9 +1526,7 @@ public final class Arm64ParallelConstRefEngine {
 		int valid = 0;
 		for (int i = 0; i < count; i++) {
 			long lo = starts[i] & ADDR_MASK;
-			long hi = (Long.compareUnsigned(ends[i], ADDR_MASK) > 0)
-				? (ADDR_MASK + 1L)
-				: (ends[i] & ADDR_MASK);
+			long hi = normalizeUncertainSpanEnd(starts[i], ends[i]);
 			if (Long.compareUnsigned(hi, lo) <= 0) {
 				continue;
 			}

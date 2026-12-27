@@ -185,14 +185,14 @@ public class CallFixupAnalyzer extends AbstractAnalyzer {
 		if (thunkAddrs != null) {
 			for (Address addr : thunkAddrs) {
 				if (!initialSet.contains(addr)) {
+					if (functionAddresses.contains(addr)) {
+						continue;  // just in case, so we don't get into recursion...
+					}
 					// only add thunk if not contained within initial added set
 					// TODO: should analysis manager do this instead so other analyzers benefit as well?
 					functionAddresses.add(addr);
 					// check if this function is also thunked
 					Function thunkingFunc = program.getFunctionManager().getFunctionAt(addr);
-					if (functionAddresses.contains(addr)) {
-						continue;  // just in case, so we don't get into recursion...
-					}
 					if (thunkingFunc != null) {
 						addInThunkedFunctionsToList(program, initialSet, thunkingFunc,
 							functionAddresses);
@@ -438,18 +438,18 @@ public class CallFixupAnalyzer extends AbstractAnalyzer {
 		return false;
 	}
 
-	private synchronized Map<String, String> getTargetFixupMap(Program program) {
+	private static synchronized Map<String, String> getTargetFixupMap(Program program) {
 		// Its possible for different compiler specs (for different processors) to share the same name
 		// So we need to check both the compilerspec id and the language id
 		LanguageID languageid = program.getLanguageID();
 		CompilerSpec compilerSpec = program.getCompilerSpec();
-		if (compilerSpec.getCompilerSpecID().equals(cachedSpecId) &&
-			languageid.equals(cachedLanguageId)) {
+		CompilerSpecID specId = compilerSpec.getCompilerSpecID();
+		if (specId.equals(cachedSpecId) &&
+			languageid.equals(cachedLanguageId) &&
+			cachedTargetFixupMap != null) {
 			return cachedTargetFixupMap;
 		}
-		cachedLanguageId = languageid;
-		cachedSpecId = compilerSpec.getCompilerSpecID();
-		cachedTargetFixupMap = new HashMap<>();
+		Map<String, String> targetFixupMap = new HashMap<>();
 		PcodeInjectLibrary snippetLibrary = compilerSpec.getPcodeInjectLibrary();
 		String[] callFixupNames = snippetLibrary.getCallFixupNames();
 		for (String fixupName : callFixupNames) {
@@ -457,10 +457,14 @@ public class CallFixupAnalyzer extends AbstractAnalyzer {
 				snippetLibrary.getPayload(InjectPayload.CALLFIXUP_TYPE, fixupName);
 			List<String> callFixupTargets = ((InjectPayloadCallfixup) payload).getTargets();
 			for (String name : callFixupTargets) {
-				cachedTargetFixupMap.put(name, fixupName);
+				targetFixupMap.put(name, fixupName);
 			}
 		}
-		return cachedTargetFixupMap;
+		Map<String, String> published = Collections.unmodifiableMap(targetFixupMap);
+		cachedTargetFixupMap = published;
+		cachedLanguageId = languageid;
+		cachedSpecId = specId;
+		return published;
 	}
 
 	/**

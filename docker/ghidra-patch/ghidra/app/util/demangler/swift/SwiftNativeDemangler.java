@@ -152,7 +152,9 @@ public class SwiftNativeDemangler {
 				ioe = e;
 			}
 			catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
 				ioe = new IOException(e);
+				break;
 			}
 		}
 		if (ioe == null) {
@@ -185,7 +187,11 @@ public class SwiftNativeDemangler {
 				: demangle(mangled, demanglerArgs)) {
 			String demangled = null;
 			List<String> treeLines = new ArrayList<>();
-			String line = reader.readLine().trim();
+			String rawLine = reader.readLine();
+			if (rawLine == null) {
+				throw new IOException("Unexpected empty output from Swift demangler");
+			}
+			String line = rawLine.trim();
 			if (!line.startsWith("Demangling for")) {
 				throw new IOException("Unexpected output: " + line);
 			}

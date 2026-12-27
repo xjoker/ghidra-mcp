@@ -28,6 +28,10 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_MAX_BYTES, MAX_ARCHIVE_MEMBERS, MAX_HEADER_BYTES = 256 * 1024 * 1024, 50_000, 32 * 1024 * 1024
 MAX_IN_MEMORY_BYTES = DEFAULT_MAX_BYTES
 _CHUNK_SIZE, _SNIFF_BYTES, _LISTED = 64 * 1024, formats.MEMBER_HEAD_BYTES, formats.LOADABLE | formats.ARCHIVES
+_MAX_AR_EXT_NAME_BYTES, _MAX_PKG_PAYLOADS, _MAX_WARNINGS = 4096, 256, 64
+_7ZZ_MAX_PREFLIGHT_BYTES = 16 * 1024 * 1024
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_HEX8_BYTES = frozenset(b"0123456789abcdefABCDEF")
 _AR_MAGIC, _RPM_MAGIC, _RPM_HDR_MAGIC = b"!<arch>\n", b"\xed\xab\xee\xdb", b"\x8e\xad\xe8\x01\x00\x00\x00\x00"
 _XAR_MAGIC, _PBZX_MAGIC, _PYINSTALLER_COOKIE, _PYINSTALLER_TAIL_BYTES = b"xar!", b"pbzx", b"MEI\x0c\x0b\x0a\x0b\x0e", 128 * 1024
 _7ZZ_FORMATS, _7ZZ_PREFLIGHT_TIMEOUT, _7ZZ_EXTRACT_TIMEOUT = frozenset({"7z", "cab", "msi", "dmg"}), 30, 60
@@ -275,6 +279,8 @@ def _parse_ar_entries(stream: BinaryIO) -> list[tuple[str, int, int]]:
         raise ArchiveError("文件不是有效的 ar/deb 归档")
     out: list[tuple[str, int, int]] = []
     while hdr := stream.read(60):
+        if len(out) >= MAX_ARCHIVE_MEMBERS:
+            raise ArchiveError(f"deb/ar 成员数量超过上限 {MAX_ARCHIVE_MEMBERS}")
         if len(hdr) < 60 or hdr[58:60] != b"`\n":
             raise ArchiveError("deb/ar 成员头损坏")
         try:
@@ -289,7 +295,7 @@ def _parse_ar_entries(stream: BinaryIO) -> list[tuple[str, int, int]]:
                 elen = int(name[3:])
             except ValueError as err:
                 raise ArchiveError("deb/ar BSD 扩展文件名无效") from err
-            if not 0 <= elen <= size:
+            if not 0 <= elen <= min(size, _MAX_AR_EXT_NAME_BYTES):
                 raise ArchiveError("deb/ar BSD 扩展文件名长度越界")
             name = stream.read(elen).rstrip(b"\x00").decode("utf-8", errors="replace")
             offset, size = offset + elen, size - elen
@@ -323,10 +329,10 @@ def _parse_cpio_newc(data: bytes, *, fmt_name: str, max_bytes: int, want_data: s
             if count == 0:
                 raise ArchiveError("负载不是有效的 newc CPIO 归档")
             break
-        try:
-            mode, fsz, nsz = int(data[pos + 14 : pos + 22], 16), int(data[pos + 54 : pos + 62], 16), int(data[pos + 94 : pos + 102], 16)
-        except ValueError as err:
-            raise ArchiveError("CPIO 头字段损坏") from err
+        mode_b, fsz_b, nsz_b = data[pos + 14 : pos + 22], data[pos + 54 : pos + 62], data[pos + 94 : pos + 102]
+        if any(len(f) != 8 or not all(b in _HEX8_BYTES for b in f) for f in (mode_b, fsz_b, nsz_b)):
+            raise ArchiveError("CPIO 头字段损坏")
+        mode, fsz, nsz = int(mode_b, 16), int(fsz_b, 16), int(nsz_b, 16)
         nend = pos + 110 + nsz
         if nend > total:
             raise ArchiveError("CPIO 文件名截断")
@@ -427,6 +433,7 @@ def _decompress_pbzx(data: bytes, *, max_bytes: int) -> bytes:
 
 @_io_guard("PKG")
 def _inspect_pkg_path(path: Path, *, max_bytes: int, want_data: set[str] | None = None):
+    fsize = path.stat().st_size
     with path.open("rb") as s:
         if len(hdr := s.read(28)) < 28 or hdr[:4] != _XAR_MAGIC:
             raise ArchiveError("文件不是有效的 XAR/PKG 安装包")
@@ -444,24 +451,34 @@ def _inspect_pkg_path(path: Path, *, max_bytes: int, want_data: set[str] | None 
         except ET.ParseError as err:
             raise ArchiveError("XAR/PKG 目录 XML 解析失败") from err
         payloads: list[tuple[str, int, int, str]] = []
-        def walk(node: ET.Element, prefix: str) -> None:
-            for ch in node.findall("file"):
-                name = (ch.findtext("name") or "").strip()
-                full = f"{prefix}/{name}" if prefix else name
-                if (ch.findtext("type") or "").strip() == "file" and name == "Payload" and (de := ch.find("data")) is not None:
-                    if (oe := de.find("offset")) is not None and (le := de.find("length")) is not None:
-                        try:
-                            ee = de.find("encoding")
-                            payloads.append((full, int((oe.text or "0").strip()), int((le.text or "0").strip()), (ee.attrib.get("style", "") if ee is not None else "").lower()))
-                        except ValueError:
-                            pass
-                walk(ch, full)
         if (toc := root.find("toc")) is not None:
-            walk(toc, "")
+            stack: list[tuple[ET.Element, str]] = [(toc, "")]
+            visited = 0
+            while stack:
+                node, prefix = stack.pop()
+                visited += 1
+                if visited > MAX_ARCHIVE_MEMBERS * 4:
+                    raise ArchiveError("XAR/PKG 目录节点数量超过上限")
+                children = node.findall("file")
+                for ch in reversed(children):
+                    name = (ch.findtext("name") or "").strip()
+                    full = f"{prefix}/{name}" if prefix else name
+                    if (ch.findtext("type") or "").strip() == "file" and name == "Payload" and (de := ch.find("data")) is not None:
+                        if (oe := de.find("offset")) is not None and (le := de.find("length")) is not None:
+                            try:
+                                ee = de.find("encoding")
+                                payloads.append((full, int((oe.text or "0").strip()), int((le.text or "0").strip()), (ee.attrib.get("style", "") if ee is not None else "").lower()))
+                            except ValueError:
+                                pass
+                            if len(payloads) > _MAX_PKG_PAYLOADS:
+                                raise ArchiveError("PKG Payload 数量超过安全上限")
+                    stack.append((ch, full))
         if not payloads:
             raise ArchiveError("PKG 安装包内未找到 Payload")
         heap, all_e, all_w, extracted, syms, uns, rem = hsz + tcomp, [], [], {}, 0, 0, max_bytes
         for pname, off, ln, enc in payloads:
+            if off < 0 or ln <= 0 or heap + off > fsize or ln > fsize - (heap + off):
+                raise ArchiveError("PKG Payload 偏移或长度越界")
             if ln > rem:
                 raise ArchiveError("PKG  超过大小上限  字节")
             s.seek(heap + off)
@@ -479,13 +496,24 @@ def _inspect_pkg_path(path: Path, *, max_bytes: int, want_data: set[str] | None 
                 cpio = raw
             else:
                 raise ArchiveError("不支持的 PKG Payload 格式")
-            rem = max(0, rem - len(cpio))
+            rem = max(0, rem - max(ln, len(cpio)))
             si, se = _parse_cpio_newc(cpio, fmt_name="pkg", max_bytes=max_bytes, want_data=want_data)
             all_e.extend(si.entries)
             all_w.extend(si.warnings)
             extracted.update(se)
             syms, uns = syms + si.skipped_symlinks, uns + si.skipped_unsafe_paths
     return ArchiveInspection("pkg", all_e, list(dict.fromkeys(all_w)), syms, uns), extracted
+
+def _parse_asar_int(val: Any) -> int:
+    if isinstance(val, bool):
+        raise ArchiveError("ASAR 成员偏移或大小字段无效")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s and s.isascii() and s.isdigit() and len(s) <= 20:
+            return int(s)
+    raise ArchiveError("ASAR 成员偏移或大小字段无效")
 
 @_io_guard("ASAR")
 def _inspect_asar_path(path: Path, *, max_bytes: int, want_data: set[str] | None = None):
@@ -502,15 +530,21 @@ def _inspect_asar_path(path: Path, *, max_bytes: int, want_data: set[str] | None
             raise ArchiveError("ASAR 头偏移越界")
         try:
             meta = json.loads(s.read(jlen).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as err:
             raise ArchiveError("ASAR JSON 头解析失败") from err
         if not isinstance(meta, dict) or not isinstance(meta.get("files"), dict):
             raise ArchiveError("ASAR JSON 缺少 files 目录结构")
-        def walk(node: dict[str, Any], prefix: str) -> None:
-            nonlocal syms, uns
-            for rname, info in node.items():
+        rem = max_bytes
+        visited = 0
+        stack: list[tuple[dict[str, Any], str]] = [(meta["files"], "")]
+        while stack and len(entries) < MAX_ARCHIVE_MEMBERS:
+            node, prefix = stack.pop()
+            for rname, info in reversed(list(node.items())):
+                visited += 1
+                if visited > MAX_ARCHIVE_MEMBERS * 4:
+                    raise ArchiveError("ASAR 目录节点数量超过上限")
                 if len(entries) >= MAX_ARCHIVE_MEMBERS:
-                    return
+                    break
                 if not isinstance(info, dict):
                     continue
                 rel = f"{prefix}/{rname}" if prefix else str(rname)
@@ -518,7 +552,7 @@ def _inspect_asar_path(path: Path, *, max_bytes: int, want_data: set[str] | None
                     syms += 1
                     continue
                 if isinstance(info.get("files"), dict):
-                    walk(info["files"], rel)
+                    stack.append((info["files"], rel))
                     continue
                 if info.get("unpacked"):
                     continue
@@ -527,9 +561,10 @@ def _inspect_asar_path(path: Path, *, max_bytes: int, want_data: set[str] | None
                     continue
                 if (off_s := info.get("offset")) is None:
                     continue
-                sz_v, off_v = int(info.get("size", 0)), int(off_s)
+                sz_v, off_v = _parse_asar_int(info.get("size", 0)), _parse_asar_int(off_s)
                 if sz_v < 0 or off_v < 0 or dbase + off_v + sz_v > fsize:
-                    warnings.append(f"ASAR 成员 {safe} 偏移越界，已跳过")
+                    if len(warnings) < _MAX_WARNINGS:
+                        warnings.append(f"ASAR 成员 {safe} 偏移越界，已跳过")
                     continue
                 if sz_v > max_bytes:
                     raise ArchiveError("ASAR 成员  大小超过上限  字节")
@@ -537,12 +572,16 @@ def _inspect_asar_path(path: Path, *, max_bytes: int, want_data: set[str] | None
                     v8_files.append(safe)
                 s.seek(dbase + off_v)
                 if want_data is not None and safe in want_data:
-                    data = s.read(sz_v)
-                    extracted[safe], det = data, _sniff_bytes(data, sz_v)
+                    if safe not in extracted:
+                        if sz_v > rem:
+                            raise ArchiveError("ASAR 提取总大小超过上限")
+                        data = s.read(sz_v)
+                        rem -= len(data)
+                        extracted[safe] = data
+                    det = _sniff_bytes(extracted[safe], sz_v)
                 else:
                     det = _sniff_bytes(s.read(min(_SNIFF_BYTES, sz_v)), sz_v)
                 entries.append(ExtEntry(safe, sz_v, det))
-        walk(meta["files"], "")
     if v8_files:
         notes.append(_V8_BYTECODE_NOTE)
         warnings.append(f"发现 {len(v8_files)} 个 .jsc V8 字节码文件，Ghidra 无法反编译")
@@ -575,6 +614,7 @@ def _inspect_pyinstaller_path(path: Path, *, max_bytes: int, want_data: set[str]
         if len(toc := s.read(toc_len)) != toc_len:
             raise ArchiveError("PyInstaller TOC 数据截断")
         pos = 0
+        rem = max_bytes
         while pos + 18 <= len(toc):
             if len(entries) >= MAX_ARCHIVE_MEMBERS:
                 warnings.append(f"成员数量超过上限 {MAX_ARCHIVE_MEMBERS}，已截断")
@@ -590,17 +630,21 @@ def _inspect_pyinstaller_path(path: Path, *, max_bytes: int, want_data: set[str]
                 uns += 1
                 continue
             if dpos < 0 or dlen < 0 or ulen < 0 or pkg_start + dpos + dlen > fsize:
-                warnings.append(f"PyInstaller 成员 {safe} 数据偏移越界，已跳过")
+                if len(warnings) < _MAX_WARNINGS:
+                    warnings.append(f"PyInstaller 成员 {safe} 数据偏移越界，已跳过")
                 continue
-            if ulen > max_bytes:
+            if ulen > max_bytes or dlen > max_bytes:
                 raise ArchiveError("PyInstaller 成员  解压后大小  字节超过上限  字节")
-            need_full = want_data is not None and safe in want_data
+            need_full = want_data is not None and safe in want_data and safe not in extracted
             s.seek(pkg_start + dpos)
             if cflag == 1 and need_full:
+                if ulen > rem:
+                    raise ArchiveError("PyInstaller 提取总大小超过上限")
                 try:
-                    data = _decompress_zlib_bounded(s.read(dlen), max_bytes, label=safe)
+                    data = _decompress_zlib_bounded(s.read(dlen), rem, label=safe)
                 except zlib.error as err:
                     raise ArchiveError("PyInstaller 成员  解压失败") from err
+                rem -= len(data)
                 extracted[safe], det = data, _sniff_bytes(data, len(data))
             elif cflag == 1:
                 try:
@@ -609,27 +653,87 @@ def _inspect_pyinstaller_path(path: Path, *, max_bytes: int, want_data: set[str]
                     head = b""
                 det = _sniff_bytes(head, ulen)
             elif need_full:
+                if dlen > rem:
+                    raise ArchiveError("PyInstaller 提取总大小超过上限")
                 data = s.read(dlen)
+                rem -= len(data)
                 extracted[safe], det = data, _sniff_bytes(data, len(data))
             else:
                 det = _sniff_bytes(s.read(min(dlen, _SNIFF_BYTES)), ulen or dlen)
             entries.append(ExtEntry(safe, ulen or dlen, det, _PYI_TYPE_NAMES.get(typecd, "file")))
     return _finish("pyinstaller", entries, warnings, 0, uns), extracted
 
-def _7zz_preflight(binary: str, path: Path, fmt: str, *, max_bytes: int) -> tuple[ArchiveInspection, dict[str, str]]:
+def _run_7zz_bounded(cmd: list[str], *, timeout: int, max_output_bytes: int) -> tuple[int, str, str]:
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired as err:
+            raise ArchiveError("7zz 预检超时") from err
+        except OSError as err:
+            raise ArchiveError("无法执行 7zz") from err
+        out, err_s = proc.stdout or "", proc.stderr or ""
+        if len(out.encode("utf-8", errors="ignore")) > max_output_bytes or len(err_s.encode("utf-8", errors="ignore")) > max_output_bytes:
+            raise ArchiveError("7zz 预检输出超过安全上限")
+        return proc.returncode, out, err_s
     try:
-        proc = subprocess.run([binary, "l", "-slt", "-p", "--", str(path)], capture_output=True, text=True, timeout=_7ZZ_PREFLIGHT_TIMEOUT, check=False)
-    except subprocess.TimeoutExpired as err:
-        raise ArchiveError("7zz 预检超时") from err
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as err:
         raise ArchiveError("无法执行 7zz") from err
-    low = f"{proc.stdout}\n{proc.stderr}".lower()
+    assert proc.stdout is not None and proc.stderr is not None
+    import threading
+
+    out_chunks, err_chunks = [], []
+    overflow = False
+
+    def _drain(pipe: BinaryIO, dest: list[bytes]) -> None:
+        nonlocal overflow
+        total = 0
+        try:
+            while chunk := pipe.read(_CHUNK_SIZE):
+                total += len(chunk)
+                if total > max_output_bytes:
+                    overflow = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    return
+                dest.append(chunk)
+        finally:
+            pipe.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as err:
+        proc.kill()
+        proc.wait()
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        raise ArchiveError("7zz 预检超时") from err
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    if overflow:
+        raise ArchiveError("7zz 预检输出超过安全上限")
+    return rc, b"".join(out_chunks).decode("utf-8", errors="replace"), b"".join(err_chunks).decode("utf-8", errors="replace")
+
+
+def _7zz_preflight(binary: str, path: Path, fmt: str, *, max_bytes: int) -> tuple[ArchiveInspection, dict[str, str]]:
+    rc, stdout, stderr = _run_7zz_bounded(
+        [binary, "l", "-slt", "-p", "--", str(path)],
+        timeout=_7ZZ_PREFLIGHT_TIMEOUT,
+        max_output_bytes=_7ZZ_MAX_PREFLIGHT_BYTES,
+    )
+    low = f"{stdout}\n{stderr}".lower()
     if "apfs" in low:
         raise ArchiveError("不支持的 APFS DMG 镜像，请先在 macOS 挂载或转换为 HFS+ 后再分析")
     if "wrong password" in low or "can not open encrypted archive" in low:
         raise ArchiveError("压缩包已加密，无法自动解包")
     header, raw_entries, in_e, cur = {}, [], False, {}
-    for raw in proc.stdout.splitlines():
+    for raw in stdout.splitlines():
         line = raw.strip()
         if line == "----------":
             in_e, cur = True, {}
@@ -644,7 +748,7 @@ def _7zz_preflight(binary: str, path: Path, fmt: str, *, max_bytes: int) -> tupl
         raw_entries.append(cur)
     if "APFS" in header.get("Type", "").upper():
         raise ArchiveError("不支持的 APFS DMG 镜像，请先在 macOS 挂载或转换为 HFS+ 后再分析")
-    if proc.returncode != 0 and not raw_entries:
+    if rc != 0 and not raw_entries:
         raise ArchiveError("7zz 无法读取该  压缩包（退出码 ）")
     entries, warnings, raw_map, syms, uns, total = [], [], {}, 0, 0, 0
     for item in raw_entries:
@@ -690,7 +794,7 @@ def _inspect_7zz_path(path: Path, fmt: str, *, max_bytes: int, want_data: set[st
     with tempfile.TemporaryDirectory(prefix="ghidra_mcp_7zz_") as tmp:
         root = Path(tmp).resolve()
         try:
-            proc = subprocess.run([binary, "x", "-y", "-p", f"-o{root}", "--", str(path), *(rn for _, rn in targets)], capture_output=True, text=True, timeout=_7ZZ_EXTRACT_TIMEOUT, check=False, preexec_fn=set_limits)
+            proc = subprocess.run([binary, "x", "-y", "-p", "-spd", f"-o{root}", "--", str(path), *(rn for _, rn in targets)], capture_output=True, text=True, timeout=_7ZZ_EXTRACT_TIMEOUT, check=False, preexec_fn=set_limits)
         except subprocess.TimeoutExpired as err:
             raise ArchiveError("7zz 解包超时") from err
         except OSError as err:

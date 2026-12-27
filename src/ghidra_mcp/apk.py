@@ -7,7 +7,7 @@ import re
 import struct
 from typing import Any
 import zipfile
-from .archives import MEMBER_READ_ERRORS, ArchiveError, open_zip, read_member
+from .archives import MEMBER_READ_ERRORS, ArchiveError, open_member, open_zip, read_member
 
 _MAX_MANIFEST_BYTES, _MAX_STRINGS, _MAX_NODES, _MAX_DEPTH = 8 * 1024 * 1024, 500_000, 200_000, 256
 _MAX_ATTRIBUTES, _MAX_STRING_CHARS, _MAX_REFERENCED_CHARS = 4096, 1 << 20, 8 * 1024 * 1024
@@ -198,7 +198,9 @@ def _qualified(pkg: str | None, name: str | None) -> str | None:
 def _int(v: Any) -> int | None:
     if isinstance(v, bool):
         return None
-    return v if isinstance(v, int) else (int(v) if isinstance(v, str) and v.isdigit() else None)
+    if isinstance(v, int):
+        return v
+    return int(v) if isinstance(v, str) and v.isascii() and v.isdigit() and len(v) <= 20 else None
 
 def _flag(el: Element, name: str) -> bool | None:
     v = el.attributes.get(name)
@@ -293,10 +295,10 @@ def summarize_manifest(root: Element) -> dict[str, Any]:
 def _hash_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str | None:
     digest = hashlib.sha256()
     try:
-        with archive.open(info) as s:
+        with open_member(archive, info) as s:
             while chunk := s.read(_HASH_CHUNK):
                 digest.update(chunk)
-    except MEMBER_READ_ERRORS:
+    except (ArchiveError, *MEMBER_READ_ERRORS):
         return None
     return digest.hexdigest()[:_HASH_PREFIX]
 
@@ -323,9 +325,9 @@ def _dex_files(archive: zipfile.ZipFile) -> list[dict[str, Any]]:
             continue
         row: dict[str, Any] = {"path": info.filename, "size_bytes": info.file_size}
         try:
-            with archive.open(info) as s:
+            with open_member(archive, info) as s:
                 head = s.read(0x70)
-        except MEMBER_READ_ERRORS:
+        except (ArchiveError, *MEMBER_READ_ERRORS):
             head = b""
         if len(head) >= 0x70 and head[:4] == b"dex\n":
             row["version"] = head[4:7].decode("ascii", errors="replace")

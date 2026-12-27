@@ -220,7 +220,7 @@ def detect_path(path: Path) -> DetectedFormat:
     try:
         with zipfile.ZipFile(path) as archive:
             return classify_zip(archive.namelist())
-    except (zipfile.BadZipFile, OSError, ValueError, EOFError):
+    except (zipfile.BadZipFile, OSError, ValueError, EOFError, NotImplementedError, RuntimeError, struct.error):
         return UNKNOWN
 
 def _directory_candidates(stream: Any) -> list[tuple[int, int, int]]:

@@ -12,6 +12,7 @@ import logging
 import lzma
 from pathlib import Path, PurePosixPath
 import re
+import struct
 from typing import Any
 import zipfile
 import zlib
@@ -38,6 +39,7 @@ MEMBER_READ_ERRORS: tuple[type[Exception], ...] = (
 )
 MAX_EXTRACT_PATHS = 32
 _COPY_CHUNK = 1024 * 1024
+_ALLOWED_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 _MIN_SNIFF_BYTES = 4
 _BUNDLE_SUFFIXES = (".app", ".appex", ".framework")
 _NATIVE_LIBRARY = re.compile(r"lib/([^/]+)/[^/]+\.so")
@@ -78,9 +80,27 @@ def open_zip(path: Path) -> zipfile.ZipFile:
         # The OSError text names the stored file's host path: log it, return only the reason.
         _LOGGER.warning("无法读取压缩包 %s：%s", path, error)
         raise ArchiveError(f"无法读取文件：{error.strerror or type(error).__name__}") from error
-    except (zipfile.BadZipFile, ValueError, EOFError) as error:
+    except (
+        zipfile.BadZipFile,
+        ValueError,
+        EOFError,
+        NotImplementedError,
+        RuntimeError,
+        struct.error,
+    ) as error:
         raise ArchiveError("文件不是有效的 zip 压缩包（IPA、APK、AAR、JAR 都是 zip）") from error
     return archive
+
+
+def open_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo | str) -> Any:
+    """只允许打开 STORED / DEFLATED 成员，防止非 deflate 解压器绕过读取上限。"""
+
+    member = archive.getinfo(info) if isinstance(info, str) else info
+    if member.compress_type not in _ALLOWED_COMPRESS_TYPES:
+        raise ArchiveError(
+            f"不支持的压缩方式（{member.compress_type}）：{member.filename}"
+        )
+    return archive.open(member)
 
 
 def read_member(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
@@ -90,7 +110,7 @@ def read_member(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
     if info.file_size > limit:
         raise ArchiveError(f"{name} 解压后 {info.file_size} 字节，超过读取上限 {limit}")
     try:
-        with archive.open(info) as stream:
+        with open_member(archive, info) as stream:
             data = stream.read(limit + 1)
     except MEMBER_READ_ERRORS as error:
         raise ArchiveError(f"无法读取 {name}：{type(error).__name__}") from error
@@ -115,9 +135,9 @@ def sniff(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> formats.DetectedFo
     if info.is_dir() or info.file_size < _MIN_SNIFF_BYTES:
         return formats.UNKNOWN
     try:
-        with archive.open(info) as stream:
+        with open_member(archive, info) as stream:
             head = stream.read(formats.MEMBER_HEAD_BYTES)
-    except MEMBER_READ_ERRORS:
+    except (ArchiveError, *MEMBER_READ_ERRORS):
         return formats.UNKNOWN
     return formats.detect_bytes(head, info.file_size)
 
@@ -151,7 +171,7 @@ def copy_member(archive: zipfile.ZipFile, name: str, destination: Path, limit: i
         raise ArchiveError(f"{name} 解压后 {info.file_size} 字节，超过上限 {limit}")
     written = 0
     try:
-        with archive.open(info) as source, destination.open("wb") as target:
+        with open_member(archive, info) as source, destination.open("wb") as target:
             while chunk := source.read(1024 * 1024):
                 written += len(chunk)
                 if written > limit:
@@ -292,7 +312,7 @@ def _copier(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> Callable[[Any], 
     def copy(stream: Any) -> None:
         written = 0
         try:
-            with archive.open(info) as source:
+            with open_member(archive, info) as source:
                 while chunk := source.read(_COPY_CHUNK):
                     written += len(chunk)
                     if written > info.file_size:

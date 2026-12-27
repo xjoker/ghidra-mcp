@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+import errno
 from hashlib import sha256
 import logging
 from urllib.parse import quote
@@ -137,6 +138,11 @@ def register_transfer_routes(app: FastMCP, transfer: FileTransfer) -> None:
         except ClientDisconnect:
             _LOGGER.warning("Upload aborted by client (file_id=%s)", file_id)
             return Response(status_code=499, headers=_NO_STORE)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                _LOGGER.warning("Upload failed due to insufficient storage (file_id=%s)", file_id)
+                return _error(507, "insufficient_storage")
+            raise
         return JSONResponse(stored.to_json(), status_code=201, headers=_NO_STORE)
 
     @app.custom_route("/files/{file_id}", methods=["GET"], include_in_schema=False)

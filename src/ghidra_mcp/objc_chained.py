@@ -5,6 +5,7 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, make_dataclass
 import struct
+import sys
 from time import monotonic
 from typing import Any, Literal
 
@@ -303,7 +304,9 @@ def _cands(ctx: ChainedFixupContext, raw_ptr: int, slot_va: int | None) -> list[
 def _resolve_cstr(ctx: ChainedFixupContext, raw_ptr: int, slot_va: int | None, valid: Callable[[str | None], bool]) -> str | None:
     return next((t for va in _cands(ctx, raw_ptr, slot_va) if valid(t := ctx.read_cstring(va))), None)
 
-def _parse_method_list_at_va(ctx: ChainedFixupContext, list_va: int) -> MethodListParseResult | None:
+def _parse_method_list_at_va(
+    ctx: ChainedFixupContext, list_va: int, *, budget_expired: Callable[[], bool] | None = None
+) -> MethodListParseResult | None:
     if not ctx.contains(list_va, 8) or (ef := ctx.read_u32(list_va)) is None or (cnt := ctx.read_u32(list_va + 4)) is None:
         return None
     is_small, is_direct = bool(ef & METHOD_LIST_IS_SMALL_FLAG), bool(ef & METHOD_LIST_DIRECT_SELECTOR_FLAG)
@@ -320,6 +323,8 @@ def _parse_method_list_at_va(ctx: ChainedFixupContext, list_va: int) -> MethodLi
     endian = ">" if ctx.big_endian else "<"
     if is_small:
         for i in range(cnt):
+            if budget_expired is not None and (i & 0xFF) == 0 and budget_expired():
+                return None
             eva = list_va + 8 + i * 12
             noff, toff, ioff = struct.unpack_from(f"{endian}iii", body, i * 12)
             ntarget = (eva + noff) & _U64_MASK
@@ -339,6 +344,8 @@ def _parse_method_list_at_va(ctx: ChainedFixupContext, list_va: int) -> MethodLi
             methods.append((sel, hex(imp_va), tstr or ""))
     else:
         for i in range(cnt):
+            if budget_expired is not None and (i & 0xFF) == 0 and budget_expired():
+                return None
             eva = list_va + 8 + i * 24
             rn, rt, ri = struct.unpack_from(f"{endian}QQQ", body, i * 24)
             if rn == 0 or (sel := _resolve_cstr(ctx, rn, eva, is_plausible_selector)) is None:
@@ -478,13 +485,28 @@ def build_context_from_program(
             except Exception:
                 pass
         if callable(getattr(memory, "getBytes", None)):
-            buf = bytearray(n)
+            jpype_mod = sys.modules.get("jpype")
             try:
-                rc = memory.getBytes(addr, buf)
-                if rc is None or int(rc) == n:
-                    return bytes(buf)
-                if int(rc) > 0:
-                    return bytes(buf[: int(rc)])
+                use_jarray = bool(jpype_mod and jpype_mod.isJVMStarted() and isinstance(memory, jpype_mod.JObject))
+            except Exception:
+                use_jarray = False
+            try:
+                if use_jarray:
+                    jbuf = jpype_mod.JArray(jpype_mod.JByte)(n)  # type: ignore[union-attr]
+                    rc = memory.getBytes(addr, jbuf)
+                    count = n if rc is None else int(rc)
+                    if count > 0:
+                        try:
+                            return memoryview(jbuf).cast("B")[:count].tobytes()
+                        except TypeError:
+                            return bytes(int(b) & 0xFF for b in jbuf[:count])
+                else:
+                    buf = bytearray(n)
+                    rc = memory.getBytes(addr, buf)
+                    if rc is None or int(rc) == n:
+                        return bytes(buf)
+                    if int(rc) > 0:
+                        return bytes(buf[: int(rc)])
             except Exception:
                 pass
         return None
@@ -735,8 +757,11 @@ def _parse_objc_metadata_core(
             if va in method_list_va_cache:
                 cand_parsed = method_list_va_cache[va]
             else:
-                cand_parsed = _parse_method_list_at_va(ctx, va)
-                method_list_va_cache[va] = cand_parsed
+                cand_parsed = _parse_method_list_at_va(ctx, va, budget_expired=_budget_expired)
+                if not timed_out:
+                    method_list_va_cache[va] = cand_parsed
+            if timed_out:
+                return (), "empty"
             if cand_parsed is None:
                 continue
             if cand_parsed.status == "chained_fallback":

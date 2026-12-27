@@ -86,8 +86,9 @@ def _check_table(layout: Layout, offset: int, count: int, entry_size: int, what:
 def _cstring(blob: bytes, offset: int, limit: int = 1024) -> str:
     if not 0 <= offset < len(blob):
         return ""
-    end = blob.find(b"\0", offset, offset + limit)
-    return blob[offset : len(blob) if end < 0 else end].decode("utf-8", errors="replace")
+    stop = min(len(blob), offset + limit)
+    end = blob.find(b"\0", offset, stop)
+    return blob[offset : stop if end < 0 else end].decode("utf-8", errors="replace")
 
 def _read_header(read: Reader, size: int) -> Layout:
     if len(ident := read(0, 16)) < 16 or ident[:4] != b"\x7fELF":
@@ -146,7 +147,8 @@ def _read_dynamic(layout: Layout) -> None:
         layout.dynamic.setdefault(tag, val)
 
 def _dynamic_strings(layout: Layout, tag: int, strings: bytes) -> list[str]:
-    return [_cstring(strings, v) for k, v in layout.dynamic_entries if k == tag][:_MAX_NEEDED]
+    offsets = [v for k, v in layout.dynamic_entries if k == tag][:_MAX_NEEDED]
+    return [_cstring(strings, v) for v in offsets]
 
 def _symbol_count(layout: Layout) -> tuple[int, bool]:
     entry = 16 if layout.bits == 32 else 24

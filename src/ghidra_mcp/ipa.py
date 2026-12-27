@@ -4,13 +4,16 @@ from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
+from time import monotonic
 from typing import Any, BinaryIO
+from xml.parsers import expat
 import zipfile
 from . import macho
-from .archives import MEMBER_READ_ERRORS, ArchiveError, enclosing_bundle, open_zip, read_member
+from .archives import MEMBER_READ_ERRORS, ArchiveError, enclosing_bundle, open_member, open_zip, read_member
 from .ipa_facts import ats_facts, entitlement_facts, identify_sdks
 
 _MAX_COMPONENTS, _MAX_PLIST_BYTES, _MIN_MACHO_BYTES = 2000, 8 * 1024 * 1024, 32
+_MAX_IPA_READ_BYTES, _IPA_INSPECT_BUDGET_SECONDS = 128 * 1024 * 1024, 30.0
 _ENTITLEMENT_CHARS, _MAX_SIGNATURE_BUFFER_BYTES, _MAX_BUNDLES = 200_000, 16 * 1024 * 1024, 500
 _PLIST_MAX_NODES, _PLIST_MAX_CHARS, _PLIST_MAX_DEPTH, _TRUNCATED = 50_000, 4 * 1024 * 1024, 64, "<truncated>"
 _APP_DIR = re.compile(r"Payload/[^/]+\.app/")
@@ -23,9 +26,10 @@ class IpaError(ArchiveError):
     """输入不是可解析的 IPA，或超出资源上限。"""
 
 def _app_dir(names: list[str]) -> str:
+    name_set = set(names)
     candidates = sorted({m.group(0)[:-1] for n in names if (m := _APP_DIR.match(n))})
     for c in candidates:
-        if f"{c}/Info.plist" in names:
+        if f"{c}/Info.plist" in name_set:
             return c
     if candidates:
         raise IpaError(f"{candidates[0]} 缺少 Info.plist")
@@ -34,7 +38,7 @@ def _app_dir(names: list[str]) -> str:
 def _load_plist(blob: bytes) -> Any:
     try:
         value = plistlib.loads(blob)
-    except (plistlib.InvalidFileException, ValueError, OverflowError, TypeError, RecursionError):
+    except (plistlib.InvalidFileException, expat.ExpatError, AttributeError, ValueError, OverflowError, TypeError, RecursionError):
         return None
     budget = [_PLIST_MAX_NODES, _PLIST_MAX_CHARS]
     def text(s: str) -> str:
@@ -116,9 +120,21 @@ def _binary_entitlements(sig: dict[str, Any] | None) -> dict[str, Any] | None:
     val = _load_plist(text.encode("utf-8"))
     return {"raw": text} if val is None else (val if isinstance(val, dict) else None)
 
+class _IpaReadBudget:
+    __slots__ = ("remaining_bytes", "deadline")
+    def __init__(self, max_bytes: int = _MAX_IPA_READ_BYTES, budget_seconds: float = _IPA_INSPECT_BUDGET_SECONDS) -> None:
+        self.remaining_bytes = max_bytes
+        self.deadline = monotonic() + budget_seconds
+    def expired(self) -> bool:
+        return self.remaining_bytes <= 0 or monotonic() >= self.deadline
+    def consume(self, n: int) -> None:
+        self.remaining_bytes -= n
+        if self.remaining_bytes < 0 or monotonic() >= self.deadline:
+            raise IpaError("IPA 解析超过读取字节或时间上限")
+
 class _ForwardReader:
-    def __init__(self, stream: BinaryIO, prefix: bytes = b"") -> None:
-        self._stream, self._prefix, self._pos = stream, bytearray(prefix), len(prefix)
+    def __init__(self, stream: BinaryIO, prefix: bytes = b"", budget: _IpaReadBudget | None = None) -> None:
+        self._stream, self._prefix, self._pos, self._budget = stream, bytearray(prefix), len(prefix), budget
     def read(self, offset: int, length: int) -> bytes:
         if length <= 0:
             return b""
@@ -128,13 +144,20 @@ class _ForwardReader:
                 if self._pos != len(self._prefix):
                     self._stream.seek(len(self._prefix))
                     self._pos = len(self._prefix)
-                chunk = self._stream.read(end - len(self._prefix))
+                need = end - len(self._prefix)
+                if self._budget is not None:
+                    self._budget.consume(need)
+                chunk = self._stream.read(need)
                 self._prefix.extend(chunk)
                 self._pos += len(chunk)
             return bytes(self._prefix[offset:end])
         if offset != self._pos:
+            if self._budget is not None and offset > self._pos:
+                self._budget.consume(offset - self._pos)
             self._stream.seek(offset)
             self._pos = offset
+        if self._budget is not None:
+            self._budget.consume(length)
         data = self._stream.read(length)
         self._pos += len(data)
         return data
@@ -161,14 +184,18 @@ def _kind(path: str, app: str, bundle_info: Any) -> tuple[str, str | None]:
                 return ("main" if directory == app else "watch_app"), bid
     return ("dylib" if path.endswith(".dylib") else "other"), None
 
-def _component(archive: zipfile.ZipFile, info: zipfile.ZipInfo, app: str, bundle_info: Any):
+def _component(archive: zipfile.ZipFile, info: zipfile.ZipInfo, app: str, bundle_info: Any, budget: _IpaReadBudget | None = None):
+    if budget is not None and budget.expired():
+        return None
     try:
-        with archive.open(info) as stream:
+        with open_member(archive, info) as stream:
             head = stream.read(4)
+            if budget is not None:
+                budget.consume(len(head))
             thin, fat = head in _THIN_MAGICS, head in _FAT_MAGICS
             if not thin and not fat:
                 return None
-            reader = _ForwardReader(stream, head)
+            reader = _ForwardReader(stream, head, budget=budget)
             kind, bundle_id = _kind(info.filename, app, bundle_info)
             want_sig, images, sig = kind in _SIGNED_KINDS, [], None
             if thin:
@@ -180,6 +207,8 @@ def _component(archive: zipfile.ZipFile, info: zipfile.ZipInfo, app: str, bundle
                     return None
                 ranges = [(s.offset, s.size) for s in sorted(slices, key=lambda s: s.offset)]
             for off, sz in ranges:
+                if budget is not None and budget.expired():
+                    break
                 img = macho.read_macho_image(reader.read, off, sz)
                 if img is None:
                     continue
@@ -188,7 +217,7 @@ def _component(archive: zipfile.ZipFile, info: zipfile.ZipInfo, app: str, bundle
                     sig = _read_signature(reader.read, img)
             if not images:
                 return None
-    except MEMBER_READ_ERRORS:
+    except (ArchiveError, *MEMBER_READ_ERRORS):
         return None
     enc = [img.arch for img in images if img.encrypted]
     return {
@@ -222,10 +251,13 @@ def inspect_ipa(path: Path) -> dict[str, Any]:
                     cache[d] = {}
             return cache[d]
         components, by_path, sigs, sig, total = [], {}, {}, None, 0
+        read_budget = _IpaReadBudget()
         for member in infos:
+            if read_budget.expired():
+                break
             if member.is_dir() or member.file_size < _MIN_MACHO_BYTES or not member.filename.startswith(f"{app}/"):
                 continue
-            found = _component(archive, member, app, binfo)
+            found = _component(archive, member, app, binfo, budget=read_budget)
             if found is None:
                 continue
             total += 1

@@ -334,6 +334,7 @@ _MAX_STEPS_HINT = (
     "ghidra.inspect(program_id, kind='call_sites', target=...) to filter natively."
 )
 _MAX_CALL_DEPTH, _MAX_AST_DEPTH, _MAX_COPY_DEPTH = 32, 128, 64
+_MAX_SOURCE_CHARS = 256 * 1024
 _MAX_REGEX_PATTERN_LEN, _MAX_REGEX_INPUT_LEN, _MAX_REGEX_BOUNDED_REPEAT = 2_000, 65_536, 256
 _MAX_FORMAT_SPEC_LEN, _MAX_FORMAT_WIDTH = 32, 10_000
 _MAX_POW_EXPONENT, _MAX_LSHIFT_BITS, _MAX_INT_BITS, _TIMEOUT_CHECK_STRIDE = 1_000, 1_024, 65_536, 256
@@ -849,9 +850,9 @@ class _ApiCallable:
         effective_kwargs = self._translate_kwargs(args, kwargs)
         if self._accepted_params:
             pos_bound = set(self._positional_params[: len(args)])
-            if "cancel_event" in self._accepted_params and "cancel_event" not in effective_kwargs and "cancel_event" not in pos_bound:
+            if "cancel_event" in self._accepted_params and "cancel_event" not in pos_bound:
                 effective_kwargs = {**effective_kwargs, "cancel_event": current_sandbox_cancel_event() or self._evaluator._cancel_event}
-            if "deadline" in self._accepted_params and "deadline" not in effective_kwargs and "deadline" not in pos_bound:
+            if "deadline" in self._accepted_params and "deadline" not in pos_bound:
                 effective_kwargs = {**effective_kwargs, "deadline": self._evaluator._deadline}
         self._evaluator.mark_sub_tool_start(self.name)
         t0, wall_start, step_idx = time.monotonic(), time.time(), int(getattr(self._evaluator, "steps", 0))
@@ -1080,6 +1081,13 @@ def _validate_ast(tree: ast.AST) -> None:
             for stmt in node.body:
                 _visit(stmt, depth + 1)
             return
+        elif isinstance(node, ast.Constant):
+            val = node.value
+            if isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > _MAX_INT_BITS:
+                raise SandboxError(f"Integer literal bit length {val.bit_length()} exceeds maximum allowed ({_MAX_INT_BITS})")
+            if isinstance(val, (str, bytes)) and len(val) > _MAX_MEMORY_READ_BYTES:
+                raise SandboxError(f"Literal length {len(val)} exceeds maximum allowed ({_MAX_MEMORY_READ_BYTES})")
+            return
         elif isinstance(node, ast.arg):
             _forbid_dunder(node.arg, "Parameter name")
             return
@@ -1180,6 +1188,8 @@ def _to_json_safe(
         return value
     if isinstance(value, int):
         budget.charge(max(8, (value.bit_length() // 3) + 4))
+        if value.bit_length() > 14_000:
+            return hex(value)
         return value
     if isinstance(value, str):
         budget.charge(len(value) + 4)
@@ -1411,6 +1421,8 @@ def _compile_safe_regex(pattern: str, flags: int = 0) -> re.Pattern[str]:
     overlap_msg = "Potentially catastrophic regex pattern: overlapping alternation inside repetition is forbidden"
     seq_overlap_msg = "Potentially catastrophic regex pattern: overlapping sequential quantifiers are forbidden"
     eff_flags = int(flags | parsed.state.flags)
+    has_var_quant = False
+    has_groupref = False
 
     def _analyze_seq(
         subpattern: Any,
@@ -1424,6 +1436,7 @@ def _compile_safe_regex(pattern: str, flags: int = 0) -> re.Pattern[str]:
         incoming_opt_streak: int = 0,
     ) -> tuple[bool, int, int, tuple[int, ...], int, int]:
         """Return (nullable, first_mask, all_mask, outgoing_quants, opt_mask, opt_streak)."""
+        nonlocal has_var_quant, has_groupref
         seq_nullable = True
         first_mask = 0
         all_mask = 0
@@ -1462,6 +1475,8 @@ def _compile_safe_regex(pattern: str, flags: int = 0) -> re.Pattern[str]:
                 )
             elif op in _REGEX_REPEAT_OPS:
                 min_c, max_c, inner = av
+                if min_c != max_c:
+                    has_var_quant = True
                 is_unbounded = max_c == _re_parser.MAXREPEAT
                 if not is_unbounded and int(max_c) > _MAX_REGEX_BOUNDED_REPEAT:
                     raise SandboxSecurityError(
@@ -1613,6 +1628,8 @@ def _compile_safe_regex(pattern: str, flags: int = 0) -> re.Pattern[str]:
                 opt_mask, opt_streak = merged_opt_m, max_opt_s
             else:
                 # GROUPREF or exotic op: treat conservatively as arbitrary non-empty/nullable token
+                if op == _re_parser.GROUPREF:
+                    has_groupref = True
                 _consume_fixed_token(_REGEX_ALL_CHARS_MASK)
                 seq_nullable = True
 
@@ -1625,6 +1642,10 @@ def _compile_safe_regex(pattern: str, flags: int = 0) -> re.Pattern[str]:
         dotall=bool(eff_flags & re.DOTALL),
         ascii_only=bool(eff_flags & re.ASCII),
     )
+    if has_groupref and has_var_quant:
+        raise SandboxSecurityError(
+            "Potentially catastrophic regex pattern: backreference combined with variable quantifier is forbidden"
+        )
     return re.compile(pattern, flags)
 
 
@@ -2551,6 +2572,44 @@ class _SandboxEvaluator:
             self._step()
             yield item
 
+    def _check_container_graph(self, *objs: Any, budget: int | None = None) -> None:
+        """Bound recursive traversal cost of nested/shared-reference containers before native C ops."""
+        stack: list[Any] = [o for o in objs if isinstance(o, (list, tuple, set, frozenset, dict, collections.deque))]
+        if not stack:
+            return
+        max_nodes = max(200_000, self.limits.max_collection_items * 4) if budget is None else budget
+        visited = 0
+        while stack:
+            cur = stack.pop()
+            visited += 1
+            if visited > max_nodes:
+                raise SandboxError(
+                    f"Container comparison/hashing complexity exceeds safe budget ({max_nodes} nodes)"
+                )
+            if (visited & 0xFF) == 0:
+                self.check_cancelled()
+                self.check_timeout()
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    visited += 1
+                    if visited > max_nodes:
+                        raise SandboxError(
+                            f"Container comparison/hashing complexity exceeds safe budget ({max_nodes} nodes)"
+                        )
+                    if isinstance(k, (list, tuple, set, frozenset, dict, collections.deque)):
+                        stack.append(k)
+                    if isinstance(v, (list, tuple, set, frozenset, dict, collections.deque)):
+                        stack.append(v)
+            elif isinstance(cur, (list, tuple, set, frozenset, collections.deque)):
+                for item in cur:
+                    visited += 1
+                    if visited > max_nodes:
+                        raise SandboxError(
+                            f"Container comparison/hashing complexity exceeds safe budget ({max_nodes} nodes)"
+                        )
+                    if isinstance(item, (list, tuple, set, frozenset, dict, collections.deque)):
+                        stack.append(item)
+
     def _safe_contains(self, needle: Any, container: Any) -> bool:
         if isinstance(container, range):
             if isinstance(needle, int):
@@ -2561,6 +2620,7 @@ class _SandboxEvaluator:
             and not isinstance(container, (list, tuple, set, frozenset, dict, str, bytes, bytearray, collections.deque))
         ):
             return any(needle == x for x in self._step_iter(container))
+        self._check_container_graph(needle, container)
         return needle in container
 
     def _safe_percent_format(self, fmt: str | bytes | bytearray, args: Any) -> str | bytes | bytearray:
@@ -2916,14 +2976,18 @@ class _SandboxEvaluator:
                 **{p: _pad_str(getattr(str, p)) for p in ("zfill", "center", "ljust", "rjust")},
             },
             list: {
-                **_direct_methods(list, ("pop", "remove", "clear", "index", "count", "reverse", "copy")),
+                **_direct_methods(list, ("pop", "clear", "reverse", "copy")),
+                "remove": lambda lst, x: (self._check_container_graph(lst, x), lst.remove(x))[1],
+                "index": lambda lst, x, *a: (self._check_container_graph(lst, x), lst.index(x, *a))[1],
+                "count": lambda lst, x: (self._check_container_graph(lst, x), lst.count(x))[1],
                 **_seq_mutators(self._check_collection_size),
                 "sort": lambda lst, *, key=None, reverse=False: (
                     _require_callable(key, "sort key", allow_none=True),
+                    self._check_container_graph(lst),
                     self.check_timeout(),
                     lst.sort(key=self._wrap_callable_step(key), reverse=reverse),
                     self.check_timeout(),
-                )[2],
+                )[3],
             },
             dict: dict_methods,
             collections.Counter: {
@@ -2935,7 +2999,10 @@ class _SandboxEvaluator:
             collections.defaultdict: dict_methods,
             collections.OrderedDict: {**dict_methods, **_direct_methods(collections.OrderedDict, ("move_to_end", "popitem"))},
             collections.deque: {
-                **_direct_methods(collections.deque, ("pop", "popleft", "rotate", "reverse", "clear", "copy", "count", "index", "remove")),
+                **_direct_methods(collections.deque, ("pop", "popleft", "rotate", "reverse", "clear", "copy")),
+                "count": lambda d, x: (self._check_container_graph(d, x), d.count(x))[1],
+                "index": lambda d, x, *a: (self._check_container_graph(d, x), d.index(x, *a))[1],
+                "remove": lambda d, x: (self._check_container_graph(d, x), d.remove(x))[1],
                 "append": _dq_append("append"), "appendleft": _dq_append("appendleft"),
                 "extend": _dq_extend("extend"), "extendleft": _dq_extend("extendleft"),
             },
@@ -2954,13 +3021,18 @@ class _SandboxEvaluator:
                 "copy": lambda h: _SafeHash(h._hasher.copy(), h._name, self, h._bytes_fed, h._max_bytes),
             },
             set: {
-                **_direct_methods(set, ("remove", "discard", "pop", "clear", "copy")),
+                **_direct_methods(set, ("pop", "clear", "copy")),
+                "remove": lambda s, x: (self._check_container_graph(x), s.remove(x))[1],
+                "discard": lambda s, x: (self._check_container_graph(x), s.discard(x))[1],
                 **{n: _set_iter_op(getattr(set, n)) for n in ("intersection", "difference", "symmetric_difference", "issubset", "issuperset", "isdisjoint")},
-                "add": lambda s, x: (self._check_collection_size(len(s) + 1) if x not in s else None, s.add(x))[1],
+                "add": lambda s, x: (self._check_container_graph(x), self._check_collection_size(len(s) + 1) if x not in s else None, s.add(x))[2],
                 "update": _set_update,
                 "union": _set_union,
             },
-            tuple: _direct_methods(tuple, ("count", "index")),
+            tuple: {
+                "count": lambda t, x: (self._check_container_graph(t, x), t.count(x))[1],
+                "index": lambda t, x, *a: (self._check_container_graph(t, x), t.index(x, *a))[1],
+            },
             bytes: {**_direct_methods(bytes, bytes_shared), **bytes_common},
             bytearray: {
                 **_direct_methods(bytearray, (*bytes_shared, "pop", "remove", "clear", "reverse", "copy")),
@@ -3359,13 +3431,20 @@ class _SandboxEvaluator:
                 return fn(*a, **call_kw)
             return _wrapped
 
+        def _safe_round(number: Any, ndigits: Any = None) -> Any:
+            if ndigits is None:
+                return round(number)
+            if isinstance(ndigits, int) and not isinstance(ndigits, bool) and abs(ndigits) > 1000:
+                raise SandboxError(f"round() ndigits ({ndigits}) outside allowed range (-1000..1000)")
+            return round(number, ndigits)
+
         def _safe_re_search(pattern: str, text: str, flags: int = 0) -> dict[str, Any] | None:
             m = self._run_re_match("search", self._compile_re_call("re_search", pattern, text, flags), text)
             return m._to_dict() if m is not None else None
-        direct = (len, range, chr, ord, divmod, hex, oct, bin, abs, round)
+        direct = (len, range, chr, ord, divmod, hex, oct, bin, abs)
         extra_builtins: dict[str, Callable[..., Any]] = {
             "__import__": _safe_import, "parallel": _safe_parallel, "help": _safe_help, "dir": _safe_dir,
-            "print": _safe_print, "format": _safe_format,
+            "print": _safe_print, "format": _safe_format, "round": _safe_round,
             "sum": _safe_sum,
             "any": lambda it: any(self._step_iter(it)),
             "all": lambda it: all(self._step_iter(it)),
@@ -3439,18 +3518,31 @@ class _SandboxEvaluator:
         def _safe_prod(iterable: Iterable[Any], *, start: Any = 1) -> Any:
             acc = start
             for item in self._bounded_materialize(iterable):
-                acc = acc * item
-                if isinstance(acc, int) and acc.bit_length() > 65_536:
-                    raise SandboxError("math.prod() integer result exceeds safe bit limit")
+                acc = self._apply_binop(ast.Mult(), acc, item)
+            return acc
+
+        def _safe_lcm(*integers: Any) -> int:
+            acc = 1
+            for val in integers:
+                self._step()
+                if not isinstance(val, int) or isinstance(val, bool):
+                    acc = math.lcm(acc, val)
+                    continue
+                if val == 0:
+                    return 0
+                acc = math.lcm(acc, val)
+                if acc.bit_length() > _MAX_INT_BITS:
+                    raise SandboxError("math.lcm() integer result exceeds safe bit limit")
             return acc
 
         math_direct = (
             "ceil", "floor", "trunc", "fabs", "sqrt", "isqrt", "pow", "exp", "log", "log2", "log10",
             "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "degrees", "radians",
-            "gcd", "lcm", "isnan", "isinf", "isfinite", "isclose", "copysign", "fmod", "modf", "frexp", "ldexp",
+            "gcd", "isnan", "isinf", "isfinite", "isclose", "copysign", "fmod", "modf", "frexp", "ldexp",
         )
         math_ns = _make_ns("math", {
             **{k: getattr(math, k) for k in math_direct},
+            "lcm": _safe_lcm,
             "comb": _safe_comb_perm(math.comb, "comb"), "perm": _safe_comb_perm(math.perm, "perm"),
             "factorial": _safe_factorial, "prod": _safe_prod, "fsum": lambda it: math.fsum(self._bounded_materialize(it)),
         }, {k: getattr(math, k) for k in ("pi", "e", "tau", "inf", "nan")})
@@ -3535,6 +3627,15 @@ class _SandboxEvaluator:
                 raise SandboxError("itertools.product() repeat outside allowed range (0..32)")
             return _wrap_iter(itertools.product(*(self._bounded_materialize(it) for it in iterables), repeat=repeat))
 
+        def _it_comb_perm(fn: Callable[..., Iterator[Any]], name: str) -> Callable[..., _SandboxGenerator]:
+            def _wrapped(it: Iterable[Any], *a: Any) -> _SandboxGenerator:
+                if a:
+                    r = a[0]
+                    if r is not None and isinstance(r, int) and not isinstance(r, bool) and r > 1000:
+                        raise SandboxError(f"itertools.{name}() r={r} exceeds maximum allowed (1000)")
+                return _wrap_iter(fn(self._bounded_materialize(it), *a))
+            return _wrapped
+
         it_fns: dict[str, Callable[..., Any]] = {
             "islice": lambda it, *a: _wrap_iter(itertools.islice(self._step_iter(it), *a)),
             "chain": lambda *its: _wrap_iter(itertools.chain(*(self._step_iter(it) for it in its))),
@@ -3543,7 +3644,8 @@ class _SandboxEvaluator:
             "pairwise": lambda it: _wrap_iter(itertools.pairwise(self._step_iter(it))),
             "count": lambda *a, **kw: _wrap_iter(itertools.count(*a, **kw)),
             "repeat": lambda obj, times=None: _wrap_iter(itertools.repeat(obj) if times is None else itertools.repeat(obj, times)),
-            **{n: (lambda it, *a, _f=getattr(itertools, n): _wrap_iter(_f(self._bounded_materialize(it), *a))) for n in ("cycle", "permutations", "combinations", "combinations_with_replacement")},
+            "cycle": lambda it: _wrap_iter(itertools.cycle(self._bounded_materialize(it))),
+            **{n: _it_comb_perm(getattr(itertools, n), n) for n in ("permutations", "combinations", "combinations_with_replacement")},
             "takewhile": _it_checked(itertools.takewhile, "takewhile() predicate"),
             "dropwhile": _it_checked(itertools.dropwhile, "dropwhile() predicate"),
             "filterfalse": _it_checked(itertools.filterfalse, "filterfalse() predicate", allow_none=True),
@@ -3554,7 +3656,13 @@ class _SandboxEvaluator:
             )[1],
             "accumulate": lambda it, func=None, *, initial=None: (
                 _require_callable(func, "accumulate() func", allow_none=True),
-                _wrap_iter(itertools.accumulate(self._step_iter(it), initial=initial) if func is None else itertools.accumulate(self._step_iter(it), self._wrap_callable_step(func), initial=initial)),
+                _wrap_iter(
+                    itertools.accumulate(
+                        self._step_iter(it),
+                        (lambda a, b: self._apply_binop(ast.Add(), a, b)) if func is None else self._wrap_callable_step(func),
+                        initial=initial,
+                    )
+                ),
             )[1],
             "product": _it_product,
         }
@@ -3928,23 +4036,40 @@ class _SandboxEvaluator:
             raise SandboxSecurityError(f"Disallowed statement: {type(stmt).__name__}")
 
     def _exec_try(self, stmt: ast.Try, scope: _Scope) -> None:
+        sandbox_exc: SandboxError | None = None
         try:
             self._exec_block(stmt.body, scope)
-        except (SandboxError, _BreakSignal, _ContinueSignal, _ReturnSignal):
+        except SandboxError as exc:
+            sandbox_exc = exc
+            raise
+        except (_BreakSignal, _ContinueSignal, _ReturnSignal):
             raise
         except Exception as exc:
             for h in stmt.handlers:
                 if self._except_matches(h.type, exc):
                     if h.name is not None:
                         scope.set_local(h.name, str(exc))
-                    self._exec_block(h.body, scope)
+                    try:
+                        self._exec_block(h.body, scope)
+                    except SandboxError as hexc:
+                        sandbox_exc = hexc
+                        raise
                     break
             else:
                 raise
         else:
-            self._exec_block(stmt.orelse, scope)
+            try:
+                self._exec_block(stmt.orelse, scope)
+            except SandboxError as oexc:
+                sandbox_exc = oexc
+                raise
         finally:
-            self._exec_block(stmt.finalbody, scope)
+            try:
+                self._exec_block(stmt.finalbody, scope)
+            except (_BreakSignal, _ContinueSignal, _ReturnSignal):
+                if sandbox_exc is not None:
+                    raise sandbox_exc
+                raise
 
     def _except_matches(self, node: ast.expr | None, exc: Exception) -> bool:
         if node is None:
@@ -3954,6 +4079,23 @@ class _SandboxEvaluator:
         if isinstance(node, ast.Tuple):
             return isinstance(exc, tuple(_ALLOWED_EXCEPT_TYPES[e.id] for e in node.elts if isinstance(e, ast.Name) and e.id in _ALLOWED_EXCEPT_TYPES))
         return False
+
+    def _assign_subscript(self, container: Any, key: Any, value: Any) -> None:
+        if isinstance(container, dict):
+            self._check_container_graph(key)
+            if key not in container:
+                self._check_collection_size(len(container) + 1)
+            container[key] = value
+        elif isinstance(key, slice):
+            if isinstance(container, bytearray):
+                rep: Any = value if isinstance(value, (bytes, bytearray)) else bytes(self._bounded_materialize(value))
+                self._check_str_size(len(container) + len(rep))
+            else:
+                rep = self._bounded_materialize(value)
+                self._check_collection_size(len(container) + len(rep))
+            container[key] = rep
+        else:
+            container[key] = value
 
     def _assign_target(self, target: ast.expr, value: Any, scope: _Scope) -> None:
         if isinstance(target, ast.Name):
@@ -3989,20 +4131,7 @@ class _SandboxEvaluator:
             if not isinstance(container, (list, dict, bytearray)):
                 raise SandboxSecurityError(f"Subscript assignment not allowed on {type(container).__name__}")
             key = self._eval_slice_or_expr(target.slice, scope)
-            if isinstance(container, dict):
-                if key not in container:
-                    self._check_collection_size(len(container) + 1)
-                container[key] = value
-            elif isinstance(key, slice):
-                if isinstance(container, bytearray):
-                    rep: Any = value if isinstance(value, (bytes, bytearray)) else bytes(self._bounded_materialize(value))
-                    self._check_str_size(len(container) + len(rep))
-                else:
-                    rep = self._bounded_materialize(value)
-                    self._check_collection_size(len(container) + len(rep))
-                container[key] = rep
-            else:
-                container[key] = value
+            self._assign_subscript(container, key, value)
             return
         raise SandboxSecurityError(f"Disallowed assignment target: {type(target).__name__}")
 
@@ -4019,7 +4148,10 @@ class _SandboxEvaluator:
             if not isinstance(container, (list, dict, bytearray)):
                 raise SandboxSecurityError(f"Augmented subscript assignment not allowed on {type(container).__name__}")
             key = self._eval_slice_or_expr(stmt.target.slice, scope)
-            container[key] = self._apply_binop(stmt.op, container[key], right)
+            if isinstance(container, dict):
+                self._check_container_graph(key)
+            updated = self._apply_binop(stmt.op, container[key], right)
+            self._assign_subscript(container, key, updated)
             return
         raise SandboxSecurityError(f"Disallowed augmented assignment target: {type(stmt.target).__name__}")
 
@@ -4042,7 +4174,10 @@ class _SandboxEvaluator:
             return val
         if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
             items = self._eval_sequence_elts(expr.elts, scope)
-            return tuple(items) if isinstance(expr, ast.Tuple) else (set(items) if isinstance(expr, ast.Set) else items)
+            if isinstance(expr, ast.Set):
+                self._check_container_graph(items)
+                return set(items)
+            return tuple(items) if isinstance(expr, ast.Tuple) else items
         if isinstance(expr, ast.Dict):
             out: dict[Any, Any] = {}
             for k_node, v_node in zip(expr.keys, expr.values, strict=True):
@@ -4054,12 +4189,17 @@ class _SandboxEvaluator:
                     out.update(mapping)
                 else:
                     k, v = self._eval_expr(k_node, scope), self._eval_expr(v_node, scope)
+                    self._check_container_graph(k)
                     if k not in out:
                         self._check_collection_size(len(out) + 1)
                     out[k] = v
             return out
         if isinstance(expr, ast.Subscript):
-            return self._eval_expr(expr.value, scope)[self._eval_slice_or_expr(expr.slice, scope)]
+            target_obj = self._eval_expr(expr.value, scope)
+            key_obj = self._eval_slice_or_expr(expr.slice, scope)
+            if isinstance(target_obj, Mapping):
+                self._check_container_graph(key_obj)
+            return target_obj[key_obj]
         if isinstance(expr, ast.Slice):
             return self._eval_slice_or_expr(expr, scope)
         if isinstance(expr, ast.BinOp):
@@ -4087,6 +4227,8 @@ class _SandboxEvaluator:
                 elif isinstance(op, ast.NotIn):
                     ok = not self._safe_contains(left, right)
                 elif (fn := _COMPARE_OPS.get(type(op))) is not None:
+                    if not isinstance(op, (ast.Is, ast.IsNot)):
+                        self._check_container_graph(left, right)
                     ok = fn(left, right)
                 else:
                     raise SandboxSecurityError(f"Disallowed comparison operator: {type(op).__name__}")
@@ -4351,12 +4493,14 @@ def execute_sandbox_script(
     """Parse, statically validate, and execute ``code`` inside the AST sandbox."""
     if not isinstance(code, str):
         raise SandboxError("code must be a string")
+    if len(code) > _MAX_SOURCE_CHARS:
+        raise SandboxError(f"Sandbox script length {len(code)} exceeds maximum allowed ({_MAX_SOURCE_CHARS})")
     if program_id is not None and not isinstance(program_id, str):
         raise ToolInputError("program_id must be a string or None")
     effective_limits, start = limits or SandboxLimits(), time.monotonic()
     try:
         tree = ast.parse(code, mode="exec")
-    except SyntaxError as exc:
+    except (SyntaxError, RecursionError, MemoryError, ValueError) as exc:
         raise SandboxError(f"Syntax error in sandbox script: {exc}") from exc
     _validate_ast(tree)
 

@@ -43,6 +43,15 @@ _TUPLE = "t = (1,)\nfor _ in range(60):\n    t = (t, t)\n"
         _LISTS + "[b].index(a)",
         _TUPLE + "{t: 1}",
         _TUPLE + "{t}",
+        _TUPLE + "set([t])",
+        _TUPLE + "s = set()\ns.update([t])",
+        _TUPLE + "dict([(t, 1)])",
+        _TUPLE + "{}.get(t)",
+        _TUPLE + "{}.pop(t, None)",
+        _TUPLE + "{}.setdefault(t, 1)",
+        _LISTS + "sorted([a, b])",
+        _LISTS + "min(a, b)",
+        _LISTS + "max([a, b])",
     ],
 )
 def test_s1_shared_structure_compare_and_hash_are_budgeted(code: str) -> None:

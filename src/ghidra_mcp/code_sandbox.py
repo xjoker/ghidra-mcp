@@ -2752,6 +2752,7 @@ class _SandboxEvaluator:
         if args:
             data = args[0] if isinstance(args[0], Mapping) else self._bounded_materialize(args[0])
             self._check_collection_size(len(target) + len(data))
+            self._check_container_graph(data)
             mutator(data)
         if kwargs:
             self._check_collection_size(len(target) + len(kwargs))
@@ -2902,6 +2903,7 @@ class _SandboxEvaluator:
             for other in others:
                 items = self._bounded_materialize(other)
                 self._check_collection_size(len(s) + len(items))
+                self._check_container_graph(items)
                 s.update(items)
         def _set_union(s: set[Any], *others: Iterable[Any]) -> set[Any]:
             res = set(s)
@@ -2933,8 +2935,14 @@ class _SandboxEvaluator:
                 getattr(dq, attr)(extra)
             return _fn
         dict_methods: dict[str, Callable[..., Any]] = {
-            **_direct_methods(dict, ("get", "items", "keys", "values", "pop", "clear", "copy")),
-            "setdefault": lambda d, k, default=None: (self._check_collection_size(len(d) + 1) if k not in d else None, d.setdefault(k, default))[1],
+            **_direct_methods(dict, ("items", "keys", "values", "clear", "copy")),
+            "get": lambda d, k, default=None: (self._check_container_graph(k), d.get(k, default))[1],
+            "pop": lambda d, k, *a: (self._check_container_graph(k), d.pop(k, *a))[1],
+            "setdefault": lambda d, k, default=None: (
+                self._check_container_graph(k),
+                self._check_collection_size(len(d) + 1) if k not in d else None,
+                d.setdefault(k, default),
+            )[2],
             "update": lambda d, *a, **kw: self._populate_mapping(d, "update", a, kw, label="update"),
         }
         bytes_shared = (
@@ -2960,6 +2968,7 @@ class _SandboxEvaluator:
                     o if isinstance(o, (set, frozenset, dict)) else self._bounded_materialize(o)
                     for o in others
                 )
+                self._check_container_graph(s, *safe_others)
                 return method(s, *safe_others)
             return _fn
         return {
@@ -3341,10 +3350,15 @@ class _SandboxEvaluator:
                 raise SandboxError(f"Integer result exceeds safe bit limit ({_MAX_INT_BITS} bits)")
             return res
 
+        def _safe_set(it: Iterable[Any] = ()) -> set[Any]:
+            items = self._bounded_materialize(it)
+            self._check_container_graph(items)
+            return set(items)
+
         type_builtins: dict[type, _SafeBuiltin] = {
             list: _SafeBuiltin("list", lambda it=(): self._bounded_materialize(it), list),
             dict: _SafeBuiltin("dict", _safe_dict, dict),
-            set: _SafeBuiltin("set", lambda it=(): set(self._bounded_materialize(it)), set),
+            set: _SafeBuiltin("set", _safe_set, set),
             tuple: _SafeBuiltin("tuple", lambda it=(): tuple(self._bounded_materialize(it)), tuple),
             str: _SafeBuiltin("str", self._safe_str, str),
             bytes: _SafeBuiltin("bytes", _safe_bytes, bytes),
@@ -3425,11 +3439,21 @@ class _SandboxEvaluator:
                 if key is not None:
                     call_kw["key"] = self._wrap_callable_step(key)
                 if len(a) == 1:
-                    return fn(self._step_iter(a[0]), **call_kw)
+                    return fn(
+                        ((self._check_container_graph(item), item)[1] for item in self._step_iter(a[0])),
+                        **call_kw,
+                    )
                 for _ in a:
                     self._step()
+                self._check_container_graph(*a)
                 return fn(*a, **call_kw)
             return _wrapped
+
+        def _safe_sorted(it: Iterable[Any], *, key: Any = None, reverse: bool = False) -> list[Any]:
+            _require_callable(key, "sorted() key", allow_none=True)
+            items = self._bounded_materialize(it)
+            self._check_container_graph(items)
+            return sorted(items, key=self._wrap_callable_step(key), reverse=reverse)
 
         def _safe_round(number: Any, ndigits: Any = None) -> Any:
             if ndigits is None:
@@ -3453,10 +3477,7 @@ class _SandboxEvaluator:
             "emit": lambda v: self._append_log(v if isinstance(v, str) else json.dumps(self._json_safe_for_eval(v), ensure_ascii=False)),
             "min": _safe_min_max(min, "min"),
             "max": _safe_min_max(max, "max"),
-            "sorted": lambda it, *, key=None, reverse=False: (
-                _require_callable(key, "sorted() key", allow_none=True),
-                sorted(self._bounded_materialize(it), key=self._wrap_callable_step(key), reverse=reverse),
-            )[1],
+            "sorted": _safe_sorted,
             "iter": lambda it: it if isinstance(it, _SandboxGenerator) else _SandboxGenerator(self._step_iter(it)),
             "next": _safe_next, "reversed": lambda seq: _SandboxGenerator(reversed(self._bounded_materialize(seq))),
             "map": _safe_map, "filter": _safe_filter, "type": _safe_type, "getattr": _safe_getattr,

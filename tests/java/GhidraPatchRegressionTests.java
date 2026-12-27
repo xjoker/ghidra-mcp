@@ -425,11 +425,12 @@ public final class GhidraPatchRegressionTests {
 			}
 
 			@Override
-			public InjectPayload getPayload(int type, String name) {
-				InjectPayloadCallfixup payload = new InjectPayloadCallfixup(name) {
+			public InjectPayload getPayload(int type, String payloadName) {
+				final String fixupKey = payloadName;
+				InjectPayloadCallfixup payload = new InjectPayloadCallfixup(fixupKey) {
 					@Override
 					public List<String> getTargets() {
-						return List.of("target_" + name);
+						return List.of("target_" + fixupKey);
 					}
 				};
 				return payload;

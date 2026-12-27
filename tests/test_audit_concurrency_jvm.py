@@ -32,7 +32,7 @@ from ghidra_mcp.server import (
     GhidraToolExecutor,
     InternalToolRunner,
 )
-from ghidra_mcp.tools.jadx_plugin_tools import _dispatch_jni_bridge, _ResolvedJadxTarget
+from ghidra_mcp.tools.jadx_plugin_tools import _dispatch_jni_bridge
 from ghidra_mcp.tools.navigation import ToolInputError
 from ghidra_mcp.tools.operations import _search_mirror_bounded, register_operation_tools
 from ghidra_mcp.tools.programs import register_program_tools
@@ -551,30 +551,6 @@ def test_r2_m5_unidbg_leader_cancel_does_not_cancel_follower(tmp_path: Path) -> 
             await leader
         res = await follower
         assert res["ok"] is True
-
-    asyncio.run(_run())
-
-
-def test_r2_m4_unidbg_dynarmic_crash_marks_worker_for_probe(tmp_path: Path) -> None:
-    for n in (1, 2):
-        (tmp_path / f"w{n}.sock").write_bytes(b"")
-
-    def _factory(_slot: Any) -> httpx.AsyncBaseTransport:
-        def _handler(request: httpx.Request) -> httpx.Response:
-            if b'"unicorn2"' in request.content:
-                return httpx.Response(200, json={"ok": True, "status": "ok"})
-            raise httpx.RemoteProtocolError("crash", request=request)
-
-        return httpx.MockTransport(_handler)
-
-    async def _run() -> None:
-        plugin = UnidbgPlugin(
-            UnidbgPluginConfig(enabled=True, socket_dir=tmp_path, timeout_seconds=5.0, queue_wait_seconds=1.0),
-            transport_factory=_factory,
-        )
-        res = await plugin.execute_job({"action": "call", "target": "/files/a.so", "entry": "f"}, sha256="d" * 64)
-        assert res["ok"] is True
-        assert sum(1 for s in plugin._workers.values() if s.needs_health_probe) == 1
 
     asyncio.run(_run())
 

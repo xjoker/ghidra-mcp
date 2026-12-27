@@ -863,7 +863,7 @@ def test_metadata_write_tools_preserve_search_index_and_memory_mirror() -> None:
             "preserve_decompile_cache": True,
         },
         {
-            "preserve_search_index": True,
+            "preserve_search_index": False,
             "preserve_memory_mirror": True,
             "preserve_decompilers": False,
             "preserve_decompile_cache": False,

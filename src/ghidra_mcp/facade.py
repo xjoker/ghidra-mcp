@@ -1057,7 +1057,7 @@ def build_facade_registry(
                     def _read_yara_rules(p: Path) -> str:
                         size = p.stat().st_size
                         if size > _YARA_RULES_MAX_BYTES:
-                            raise ToolInputError(f"YARA 规则文件过大（超过 {_YARA_RULES_MAX_BYTES} 字节上限）")
+                            raise ToolInputError("YARA 规则文件过大（超过 1 MiB 上限）")
                         return p.read_text(encoding="utf-8")
 
                     try:

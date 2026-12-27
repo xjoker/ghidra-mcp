@@ -812,7 +812,6 @@ class UnidbgPlugin:
             except _CRASH_ERRORS as exc:
                 self._evict_slot_client(slot)
                 if can_fb and not used_fb:
-                    self._mark_slot_faulted(slot, cooldown_seconds=0.0, record_breaker=False)
                     _audit_unidbg_job(cur_payload, attempt_wall_start, exc=exc, worker_id=slot.worker_id)
                     _record_crash_once(type(exc).__name__)
                     last_error = UnidbgWorkerError(f"unidbg worker 执行中途崩溃或断连：{type(exc).__name__}", worker_id=slot.worker_id)

@@ -1156,9 +1156,6 @@ class BaseUdsWorkerPool:
                 raise
             except (httpx.ReadTimeout, TimeoutError):
                 self._evict_slot_client(slot)
-                remaining_drain = max(0.5, worker_hard_secs - (self._clock() - req_started) + 0.5)
-                with self._lock:
-                    slot.quarantine_until = max(slot.quarantine_until, self._clock() + remaining_drain)
                 elapsed_ms = (self._clock() - started) * 1000.0
                 self._record_job_metrics(slot, elapsed_ms=elapsed_ms, failed=True)
                 reason = f"{self.plugin_name}_timeout"

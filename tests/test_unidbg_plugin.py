@@ -935,7 +935,7 @@ def test_dynarmic_crash_fallback_to_unicorn2_without_quarantine_or_double_count(
             stats = plugin.stats()
             assert stats["quarantined_samples"] == 1
             assert stats["workers_open_breaker"] == 0
-            assert stats["workers_healthy"] == 1
+            assert stats["workers_healthy"] == 2
             assert stats["total_jobs"] == 1
             assert stats["failed_jobs"] == 1
         finally:

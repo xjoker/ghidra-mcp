@@ -1,5 +1,5 @@
 """程序会话生命周期工具。"""
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 import re
 from typing import Any, Callable, Literal
@@ -248,22 +248,24 @@ def register_program_tools(
         try:
             job = analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
         except AnalysisJobBusyError:
-            if (winner := analysis_jobs.active_job_for(program_id)) is not None:
-                winner_profile = winner.get("profile")
-                if winner_profile is not None and not analyzers.covers(str(winner_profile), analysis_profile):
+            if (active := analysis_jobs.active_job_for(program_id)) is not None:
+                active_profile = active.get("profile")
+                if active_profile is not None and not analyzers.covers(str(active_profile), analysis_profile):
                     raise ToolInputError(
-                        f"程序 {program_id} 已有正在进行的分析任务（analysis_job_id={winner['analysis_job_id']}，状态 {winner['status']}，"
-                        f"profile={winner_profile}），无法满足请求的 analysis_profile={analysis_profile}；请先用 analysis_status 等待完成，或用 analysis_cancel 取消后再发起新分析"
+                        f"程序 {program_id} 已有正在进行的分析任务（analysis_job_id={active['analysis_job_id']}，状态 {active['status']}，"
+                        f"profile={active_profile}），无法满足请求的 analysis_profile={analysis_profile}；请先用 analysis_status 等待完成，或用 analysis_cancel 取消后再发起新分析"
                     ) from None
-                return {**result, "analysis_job_id": winner["analysis_job_id"], "status": winner["status"], "analysis_profile": winner_profile}
+                return {**result, "analysis_job_id": active["analysis_job_id"], "status": active["status"], "analysis_profile": active_profile}
             raise
         except BaseException:
             if not opened.reused:
                 reserve_ctx = analysis_jobs.reserve_close(program_id) if callable(getattr(analysis_jobs, "reserve_close", None)) else nullcontext()
                 close_lock_ctx = locks.hold(program_id, timeout=0) if (locks is not None and callable(getattr(locks, "hold", None))) else nullcontext()
-                with suppress(ProgramBusyError, WorkspaceError, TimeoutError):
+                try:
                     with reserve_ctx, close_lock_ctx:
                         workspace.close(program_id)
+                except (ProgramBusyError, WorkspaceError, TimeoutError):
+                    pass
             raise
         return {**result, "analysis_job_id": str(job["analysis_job_id"]), "status": str(job["status"]), "analysis_profile": plan.label}
 

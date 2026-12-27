@@ -241,12 +241,14 @@ class PatchJournal:
             status = rec.get("status")
             if require_status and status is None:
                 _fail_corrupt("版本化补丁日志操作记录缺少必填的 status 字段")
-            if status is not None and status not in {"pending", "applied", "reverted"}:
+            if status is not None and status not in {"pending", "applied", "reverting", "reverted"}:
                 _fail_corrupt("补丁日志操作记录 status 字段无效")
             reverted = rec.get("reverted")
             if reverted is not None and not isinstance(reverted, bool):
                 _fail_corrupt("补丁日志操作记录 reverted 字段无效")
-            if (status == "reverted" and reverted is False) or (reverted is True and status in {"pending", "applied"}):
+            if (status == "reverted" and reverted is False) or (
+                reverted is True and status in {"pending", "applied", "reverting"}
+            ):
                 _fail_corrupt("补丁日志操作记录 status 与 reverted 状态冲突")
             inst_id = rec.get("program_instance_id")
             if inst_id is not None and (not isinstance(inst_id, str) or not inst_id.strip()):
@@ -409,6 +411,10 @@ class PatchJournal:
             record["program_instance_id"] = program_instance_id.strip()
         with self._lock:
             records = self._load_locked(program_id)
+            record["seq"] = 1 + max(
+                (r["seq"] for r in records.values() if type(r.get("seq")) is int),
+                default=0,
+            )
             records[resolved_op_id] = record
             self._save_locked(program_id, records)
         return dict(record)
@@ -449,16 +455,22 @@ class PatchJournal:
             return True
 
     def find_unresolved_pending(self, program_id: str) -> list[dict[str, Any]]:
-        """Return all non-reverted ``pending`` operations for ``program_id``."""
+        """Return all non-reverted ``pending`` or ``reverting`` operations for ``program_id``."""
 
         with self._lock:
             records = self._load_locked(program_id)
             items = [
                 dict(rec)
                 for rec in records.values()
-                if not rec.get("reverted", False) and rec.get("status") == "pending"
+                if not rec.get("reverted", False) and rec.get("status") in {"pending", "reverting"}
             ]
-        items.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("op_id") or "")))
+        items.sort(
+            key=lambda r: (
+                r["seq"] if type(r.get("seq")) is int else 0,
+                str(r.get("created_at") or ""),
+                str(r.get("op_id") or ""),
+            )
+        )
         return items
 
     def ensure_no_unresolved_pending(self, program_id: str) -> None:
@@ -492,7 +504,13 @@ class PatchJournal:
                 for rec in records.values()
                 if include_reverted or not rec.get("reverted", False)
             ]
-        items.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("op_id") or "")))
+        items.sort(
+            key=lambda r: (
+                r["seq"] if type(r.get("seq")) is int else 0,
+                str(r.get("created_at") or ""),
+                str(r.get("op_id") or ""),
+            )
+        )
         return items
 
     def find_applied_by_plan_hash(
@@ -532,6 +550,36 @@ class PatchJournal:
         )
         return matches[-1]
 
+    def mark_reverting(self, program_id: str, op_id: str) -> dict[str, Any]:
+        """Persist revert intent BEFORE the ProgramDB save."""
+
+        with self._lock:
+            records = self._load_locked(program_id)
+            rec = records.get(op_id)
+            if rec is None:
+                raise PatchJournalError(f"补丁日志记录不存在：program_id={program_id}")
+            rec = dict(rec)
+            if rec.get("status") != "reverting":
+                rec["revert_from"] = rec.get("status") or "applied"
+            rec["status"] = "reverting"
+            records[op_id] = rec
+            self._save_locked(program_id, records)
+            return dict(rec)
+
+    def abort_reverting(self, program_id: str, op_id: str) -> bool:
+        """Restore the prior status after a successful in-process revert undo."""
+
+        with self._lock:
+            records = self._load_locked(program_id)
+            rec = records.get(op_id)
+            if rec is None or rec.get("status") != "reverting":
+                return False
+            rec = dict(rec)
+            rec["status"] = rec.pop("revert_from", "applied")
+            records[op_id] = rec
+            self._save_locked(program_id, records)
+            return True
+
     def mark_reverted(self, program_id: str, op_id: str) -> dict[str, Any] | None:
         """Mark ``op_id`` as reverted and persist the updated journal."""
 
@@ -541,6 +589,7 @@ class PatchJournal:
             if rec is None:
                 return None
             rec = dict(rec)
+            rec.pop("revert_from", None)
             rec["reverted"] = True
             rec["status"] = "reverted"
             rec["reverted_at"] = _utc_now_iso()

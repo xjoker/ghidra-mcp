@@ -317,6 +317,7 @@ class _CondState:
     true_val: int | None
     false_val: int | None
     condition: str
+    taken: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,7 +325,7 @@ class _BcfFlags:
     kind: str
     lhs: int
     rhs: int
-    guard_addr: int
+    guards: frozenset[int]
     bit_width: int = 32
 
 
@@ -337,7 +338,54 @@ class _BlockEvalResult:
     bcf_dead_dst: int | None
     bcf_dead_cond: str | None
     bcf_guard_addr: int | None
-    bcf_cond_result: bool | None
+    bcf_guards: frozenset[int] = frozenset()
+    state_guards: frozenset[int] = frozenset()
+
+
+_RMW_PREFIXES = ("SWP", "CAS", "LDADD", "LDCLR", "LDEOR", "LDSET", "LDSMAX", "LDSMIN", "LDUMAX", "LDUMIN")
+_FP_WIDTH = {"q": 16, "d": 8, "s": 4, "h": 2, "b": 1}
+_FP_REG_RE = re.compile(r"^([qdshb])\d{1,2}$", re.IGNORECASE)
+_SLOT_KEY_RE = re.compile(r"^stack:(\w+)([+-])0x([0-9a-f]+)$")
+_PAIR_LOAD_MNEMONICS = frozenset({"LDP", "LDPSW", "LDNP", "LDXP", "LDAXP"})
+_X86_FLAG_ALU = frozenset({"ADD", "SUB", "AND", "OR", "ORR", "XOR", "EOR", "INC", "DEC", "SHL", "SHR", "NEG"})
+
+
+def _is_arm_store(mn: str, arch: str) -> bool:
+    return arch != "x86" and mn.startswith(("ST", *_RMW_PREFIXES))
+
+
+def _mem_operand_index(ops: list[str]) -> int:
+    return next((i for i, tok in enumerate(ops) if _is_mem_operand(tok)), len(ops) - 1)
+
+
+def _store_result_regs(mn: str, ops: list[str]) -> list[str]:
+    if mn.startswith(("STXR", "STLXR", "STXP", "STLXP")):
+        return ops[:1]
+    return ops[:_mem_operand_index(ops)] if mn.startswith(_RMW_PREFIXES) else []
+
+
+def _writeback_base(ops: list[str]) -> str | None:
+    for i, tok in enumerate(ops):
+        s = tok.strip()
+        if s.startswith("[") and (s.endswith("!") or i + 1 < len(ops)):
+            return s[1:].split(",")[0].rstrip("]! ").strip().lower()
+    return None
+
+
+def _lsl_operand(value: Any, ops: list[str], idx: int, mask: int) -> int | None:
+    """Apply an optional LSL; any other shift/extend modifier is treated as unknown."""
+    if not isinstance(value, int):
+        return None
+    if idx >= len(ops):
+        return value
+    sh = _parse_shift(ops, idx) if ops[idx].strip().upper().startswith("LSL") else None
+    return None if sh is None else (value << sh) & mask
+
+
+def _slot_pos(key: str) -> tuple[str, int] | None:
+    if (m := _SLOT_KEY_RE.match(key)) is None:
+        return None
+    return m.group(1), int(m.group(3), 16) * (-1 if m.group(2) == "-" else 1)
 
 
 def _coerce_instruction(raw: Any) -> InstructionNode:
@@ -605,7 +653,7 @@ def _parse_branch_target(insn: InstructionNode, successors: Sequence[int]) -> in
 
 
 def _parse_indexed_mem_operand(operand: str, *, arch: str = "arm64") -> tuple[str | None, str | None, int | None, int | None]:
-    s = _strip_ptr_prefix(operand)
+    s = _strip_ptr_prefix(operand).rstrip("! ")
     if not (s.startswith("[") and s.endswith("]")):
         return None, None, None, 0
     parts = [p.strip() for p in s[1:-1].split(",") if p.strip()]
@@ -830,9 +878,11 @@ def _analyze_switch_block(
             r1, r2, imm2 = _canon_reg(ops[i1]), _canon_reg(ops[i2]), _insn_operand_scalar(insn, i2, ops[i2])
             bw, mask = (64, _MASK64) if (_insn_operand_is_64bit(insn, i1, ops[i1]) or _insn_operand_is_64bit(insn, i2, ops[i2])) else (32, _MASK32)
             sr = rc = None
+            last_cmp = None
+            imm2 = _lsl_operand(imm2, ops, i2 + 1, mask)
             if r1 is not None and imm2 is not None:
                 sr, rc = r1, imm2
-            elif r1 is not None and r2 is not None:
+            elif r1 is not None and r2 is not None and len(ops) == i2 + 1:
                 if r2 in reg_consts and r1 not in reg_consts:
                     sr, rc = r1, reg_consts[r2]
                 elif r1 in reg_consts and r2 not in reg_consts:
@@ -841,6 +891,8 @@ def _analyze_switch_block(
                 last_cmp = (sr, reg_from_slot.get(sr), (-rc if mn == "CMN" else rc) & mask, bw)
                 if dst_r is not None and dst_r != "zr":
                     last_subs_dst[dst_r] = last_cmp
+        elif mn in _FLAG_SETTING_MNEMONICS:
+            last_cmp = None
         elif (cond := _extract_cond_branch(mn)) is not None and last_cmp is not None:
             sr, slot, cv, bw = last_cmp
             target = _parse_branch_target(insn, succs)
@@ -874,12 +926,16 @@ def _eval_block_local(
     reg_vals: dict[str, int | _CondState] = {}
     reg_defs: dict[str, set[int]] = {}
     reg_addr: dict[str, int] = {}
-    reg_guard: dict[str, int] = {}
+    reg_guard: dict[str, frozenset[int]] = {}
     slot_vals: dict[str, int | _CondState] = {}
+    slot_guard: dict[str, frozenset[int]] = {}
+    slot_width: dict[str, int] = {}
+    no_guards: frozenset[int] = frozenset()
     state_slot_key = _canonical_stack_slot_key(state_slot) if state_slot is not None else None
     caller_saved = _CALLER_SAVED.get(arch, _CALLER_SAVED["arm64"])
-    res = _BlockEvalResult(None, False, set(), None, None, None, None, None)
+    res = _BlockEvalResult(None, False, set(), None, None, None, None)
     last_bcf: _BcfFlags | None = None
+    pending_wb: str | None = None
 
     def _kill(rk: str | None) -> None:
         if rk is not None:
@@ -889,16 +945,32 @@ def _eval_block_local(
     def _mark_state(dst: str, idx: int, val: int | _CondState | None, deps: Iterable[int] = ()) -> None:
         if state_reg is not None and dst == state_reg and state_slot_key is None:
             res.state_written, res.state_value = True, val
+            res.state_guards = reg_guard.get(dst, no_guards)
             res.state_write_indices.add(idx)
             res.state_write_indices.update(deps)
 
-    def _write_slot(slot: str, val: int | _CondState | None, idx: int, src_r: str | None) -> None:
+    def _write_slot(slot: str, val: int | _CondState | None, idx: int, src_r: str | None, width: int = 4) -> None:
+        if (pos := _slot_pos(slot)) is not None:
+            candidates = set(slot_vals) | ({state_slot_key} if state_slot_key else set())
+            for other in candidates:
+                op = _slot_pos(other)
+                if other != slot and op is not None and op[0] == pos[0] and (
+                    max(op[1], pos[1]) < min(op[1] + slot_width.get(other, 4), pos[1] + width)
+                ):
+                    slot_vals.pop(other, None)
+                    slot_guard.pop(other, None)
+                    if other == state_slot_key:
+                        res.state_written, res.state_value = True, None
+                        res.state_guards = no_guards
+        slot_width[slot] = width
+        slot_guard[slot] = reg_guard.get(src_r, no_guards) if src_r else no_guards
         if val is not None:
             slot_vals[slot] = val
         else:
             slot_vals.pop(slot, None)
         if state_slot_key is not None and slot == state_slot_key:
             res.state_written, res.state_value = True, val
+            res.state_guards = slot_guard[slot]
             res.state_write_indices.add(idx)
             if src_r is not None and src_r in reg_defs:
                 res.state_write_indices.update(reg_defs[src_r])
@@ -925,26 +997,36 @@ def _eval_block_local(
     def _op_val(tok: str, reg: str | None) -> int | _CondState | None:
         return 0 if _is_zero_reg(tok) else (reg_vals.get(reg) if reg else None)
 
-    def _record_bcf(taken: bool, insn: InstructionNode, guard_addr: int, dead_t: str | None, dead_f: str | None) -> None:
+    def _record_bcf(taken: bool, insn: InstructionNode, guards: frozenset[int], dead_t: str | None, dead_f: str | None) -> None:
         target = _parse_branch_target(insn, succs)
         other = next((s for s in succs if s != target), None)
-        if target is not None and other is not None:
-            res.bcf_guard_addr, res.bcf_cond_result = guard_addr, taken
+        if target in succs and other is not None and guards:
+            res.bcf_guard_addr, res.bcf_guards = min(guards), guards
             res.bcf_live_dst, res.bcf_dead_dst = (target, other) if taken else (other, target)
             res.bcf_dead_cond = dead_t if taken else dead_f
 
     for idx, insn in enumerate(insns):
+        if pending_wb is not None:
+            if pending_wb in _STACK_BASES:
+                slot_vals.clear()
+                slot_guard.clear()
+            elif (wb_rk := _canon_reg(pending_wb, arch=arch)) is not None:
+                _kill(wb_rk)
+                _mark_state(wb_rk, idx, None)
+            pending_wb = None
         mn, ops = insn.mnemonic.upper(), _insn_operands(insn)
         if mn in _PAC_MNEMONICS or mn in _NOP_MNEMONICS:
             continue
+        if mn in _LOAD_MNEMONICS or mn in _PAIR_LOAD_MNEMONICS or _is_arm_store(mn, arch):
+            pending_wb = _writeback_base(ops)
         if mn in ("ADRP", "ADR") and len(ops) >= 2:
             if (dst := _canon_reg(ops[0], arch=arch)) is not None:
                 _kill(dst)
                 if (addr := _parse_addr_token(ops[1])) is not None:
                     reg_addr[dst] = addr
             continue
-        if mn in _LOAD_MNEMONICS and len(ops) >= 2:
-            if mn == "LDP" and len(ops) >= 3:
+        if (mn in _LOAD_MNEMONICS or mn in _PAIR_LOAD_MNEMONICS) and len(ops) >= 2:
+            if mn in _PAIR_LOAD_MNEMONICS and len(ops) >= 3:
                 for tok in ops[:2]:
                     _kill(d := _canon_reg(tok, arch=arch))
                     if d is not None:
@@ -971,15 +1053,29 @@ def _eval_block_local(
                     gh = _find_guard(ops[1], load_bytes) or _find_guard(insn.display_text(), load_bytes)
             _kill(dst)
             if gh is not None:
-                reg_vals[dst], reg_guard[dst] = 0, gh
+                reg_vals[dst], reg_guard[dst] = 0, frozenset({gh})
             elif (slot := _insn_operand_stack_slot(insn, 1, ops[1])[0]) is not None and slot in slot_vals:
                 reg_vals[dst] = slot_vals[slot]
+                if slot_guard.get(slot):
+                    reg_guard[dst] = slot_guard[slot]
             _mark_state(dst, idx, reg_vals.get(dst))
             continue
-        if mn in _STORE_MNEMONICS and len(ops) >= 2:
-            src_r = _canon_reg(ops[0], arch=arch)
-            if (slot := _insn_operand_stack_slot(insn, len(ops) - 1, ops[-1])[0]) is not None:
-                _write_slot(slot, _op_val(ops[0], src_r), idx, src_r)
+        if _is_arm_store(mn, arch) and len(ops) >= 2:
+            mi = _mem_operand_index(ops)
+            if (slot := _insn_operand_stack_slot(insn, mi, ops[mi])[0]) is not None:
+                pair = mn in {"STP", "STNP", "STXP", "STLXP"}
+                data = ops[max(0, mi - (2 if pair else 1)):mi]
+                total = _store_access_width(mn, ops)
+                step, pos = max(1, total // max(1, len(data))), _slot_pos(slot)
+                for n, tok in enumerate(data):
+                    key = slot if (n == 0 or pos is None) else _format_stack_slot(pos[0], pos[1] + n * step)[0]
+                    reg = _canon_reg(tok, arch=arch)
+                    plain = mn.startswith("ST") and not mn.startswith(("STXR", "STLXR", "STXP", "STLXP")) and step in (4, 8)
+                    _write_slot(key, _op_val(tok, reg) if plain else None, idx, reg, step)
+            for tok in _store_result_regs(mn, ops):
+                if (rk := _canon_reg(tok, arch=arch)) is not None:
+                    _kill(rk)
+                    _mark_state(rk, idx, None)
             continue
         if mn in ("MOVW", "MOVT") and len(ops) >= 2:
             dst, imm = _canon_reg(ops[0], arch=arch), _parse_int(ops[1])
@@ -993,27 +1089,35 @@ def _eval_block_local(
                     reg_vals.pop(dst, None)
                 reg_guard.pop(dst, None)
                 reg_addr.pop(dst, None)
+                _mark_state(dst, idx, reg_vals.get(dst), reg_defs.get(dst, ()))
             elif dst is not None:
                 _kill(dst)
+                _mark_state(dst, idx, None)
             continue
         if mn in ("MOVZ", "MOV") and len(ops) >= 2:
             if _is_mem_operand(ops[0]):
                 if (slot := _insn_operand_stack_slot(insn, 0, ops[0])[0]) is not None:
                     imm, src_r = _insn_operand_scalar(insn, 1, ops[1]), _canon_reg(ops[1], arch=arch)
                     smask = _MASK64 if ("qword ptr" in ops[0].lower() or _insn_operand_is_64bit(insn, 1, ops[1])) else _MASK32
-                    _write_slot(slot, (imm & smask) if imm is not None else (reg_vals.get(src_r) if src_r else None), idx, src_r)
+                    swidth = 8 if smask == _MASK64 else 4
+                    _write_slot(slot, (imm & smask) if imm is not None else (reg_vals.get(src_r) if src_r else None), idx, src_r, swidth)
                 continue
             if (dst := _canon_reg(ops[0], arch=arch)) is None:
                 continue
             if _is_mem_operand(ops[1]):
                 mov_load_bytes = 8 if _insn_operand_is_64bit(insn, 0, ops[0]) else 4
-                gh = _find_guard(ops[1], mov_load_bytes) or _find_guard(insn.display_text(), mov_load_bytes)
+                br_x, ir_x, _, _ = _parse_indexed_mem_operand(ops[1], arch=arch)
+                has_x86_reg = arch == "x86" and (br_x is not None or ir_x is not None)
+                gh = None if has_x86_reg else (_find_guard(ops[1], mov_load_bytes) or _find_guard(insn.display_text(), mov_load_bytes))
                 _kill(dst)
                 if gh is not None:
-                    reg_vals[dst], reg_guard[dst] = 0, gh
+                    reg_vals[dst], reg_guard[dst] = 0, frozenset({gh})
+                    _mark_state(dst, idx, 0)
                     continue
                 if (slot := _insn_operand_stack_slot(insn, 1, ops[1])[0]) is not None and slot in slot_vals:
                     reg_vals[dst] = slot_vals[slot]
+                    if slot_guard.get(slot):
+                        reg_guard[dst] = slot_guard[slot]
                 _mark_state(dst, idx, reg_vals.get(dst))
                 continue
             mask = _MASK64 if _insn_operand_is_64bit(insn, 0, ops[0]) else _MASK32
@@ -1025,7 +1129,9 @@ def _eval_block_local(
                     reg_vals[dst] = 0 if imm is None else ((imm << shift) & mask)
                     reg_defs[dst] = {idx}
             elif (src := _canon_reg(ops[1], arch=arch)) is not None and src in reg_vals:
-                reg_vals[dst], reg_defs[dst] = reg_vals[src], set(reg_defs.get(src, set())) | {idx}
+                src_val = reg_vals[src]
+                reg_vals[dst] = (src_val & mask) if isinstance(src_val, int) else src_val
+                reg_defs[dst] = set(reg_defs.get(src, set())) | {idx}
                 for d in (reg_guard, reg_addr):
                     if src in d:
                         d[dst] = d[src]
@@ -1060,12 +1166,17 @@ def _eval_block_local(
             if (dst := _canon_reg(ops[0], arch=arch)) is not None:
                 t_int, f_int, cond, rn, rm = _eval_csel_pair(mn, ops, reg_vals, arch)
                 deps = {idx} | (reg_defs.get(rn, set()) if rn else set()) | (reg_defs.get(rm, set()) if rm else set())
-                cs = _CondState(t_int, f_int, cond)
+                src_guards = (reg_guard.get(rn, no_guards) if rn else no_guards) | (reg_guard.get(rm, no_guards) if rm else no_guards)
                 ev = _eval_cond(cond, last_bcf) if last_bcf is not None else None
+                cs = _CondState(t_int, f_int, cond, ev)
+                if ev is not None and last_bcf is not None:
+                    src_guards |= last_bcf.guards
                 reg_defs[dst] = deps
                 reg_addr.pop(dst, None)
+                reg_guard.pop(dst, None)
+                if src_guards:
+                    reg_guard[dst] = src_guards
                 if ev is not None and last_bcf is not None:
-                    res.bcf_guard_addr, res.bcf_cond_result = last_bcf.guard_addr, ev
                     chosen = t_int if ev else f_int
                     if chosen is not None:
                         reg_vals[dst] = chosen
@@ -1073,7 +1184,6 @@ def _eval_block_local(
                         reg_vals.pop(dst, None)
                 else:
                     reg_vals[dst] = cs
-                    reg_guard.pop(dst, None)
                 _mark_state(dst, idx, cs, deps)
             continue
         if mn == "CSET" and len(ops) >= 2:
@@ -1083,9 +1193,10 @@ def _eval_block_local(
                 _kill(dst)
                 reg_defs[dst] = {idx}
                 if ev is not None and last_bcf is not None:
-                    reg_vals[dst], reg_guard[dst] = (1 if ev else 0), last_bcf.guard_addr
+                    reg_vals[dst], reg_guard[dst] = (1 if ev else 0), last_bcf.guards
                 else:
                     reg_vals[dst] = _CondState(1, 0, cond)
+                _mark_state(dst, idx, reg_vals[dst])
             continue
         if (cc := _extract_cmov_cond(mn)) is not None and len(ops) >= 2:
             if (dst := _canon_reg(ops[0], arch=arch)) is not None:
@@ -1100,28 +1211,37 @@ def _eval_block_local(
         if mn in _ALU_OPS and len(ops) >= 2:
             dst = _canon_reg(ops[0], arch=arch)
             lt, rt = (ops[1], ops[2]) if len(ops) >= 3 else (ops[0], ops[1])
-            sets_flags = mn in _FLAG_SETTING_MNEMONICS
+            sets_flags = mn in _FLAG_SETTING_MNEMONICS or (arch == "x86" and mn in _X86_FLAG_ALU)
             if dst is None:
                 if sets_flags:
                     last_bcf = None
                 continue
             lr, rr, rimm = _canon_reg(lt, arch=arch), _canon_reg(rt, arch=arch), _parse_int(rt)
+            mask, bw = (_MASK64, 64) if (_is_64bit_reg(ops[0]) or _is_64bit_reg(lt)) else (_MASK32, 32)
+            rimm = _lsl_operand(rimm, ops, 3, mask)
             if mn == "ADD" and lr in reg_addr and rimm is not None:
-                reg_addr[dst] = reg_addr[lr] + rimm
+                reg_addr[dst] = (reg_addr[lr] + rimm) & _MASK64
                 reg_vals.pop(dst, None)
                 reg_guard.pop(dst, None)
+                if sets_flags:
+                    last_bcf = None
+                _mark_state(dst, idx, None)
                 continue
-            if mn in ("EOR", "XOR") and lr is not None and lr == rr:
+            if mn in ("EOR", "XOR") and lr is not None and lr == rr and len(ops) <= 3:
                 reg_vals[dst], reg_defs[dst] = 0, {idx}
                 reg_addr.pop(dst, None)
+                reg_guard.pop(dst, None)
+                if sets_flags:
+                    last_bcf = None
+                _mark_state(dst, idx, 0, {idx})
                 continue
-            mask, bw = (_MASK64, 64) if (_is_64bit_reg(ops[0]) or _is_64bit_reg(lt)) else (_MASK32, 32)
-            lv, rv = _op_val(lt, lr), (rimm if rimm is not None else _op_val(rt, rr))
-            gsrc = (reg_guard.get(lr) if lr else None) or (reg_guard.get(rr) if rr else None)
+            lv = _op_val(lt, lr)
+            rv = rimm if rimm is not None else _lsl_operand(_op_val(rt, rr), ops, 3, mask)
+            gsrc = (reg_guard.get(lr, no_guards) if lr else no_guards) | (reg_guard.get(rr, no_guards) if rr else no_guards)
             if isinstance(lv, int) and isinstance(rv, int):
                 ov = _ALU_OPS[mn](lv, rv) & mask
                 reg_vals[dst] = ov
-                if gsrc is not None:
+                if gsrc:
                     reg_guard[dst] = gsrc
                     last_bcf = _BcfFlags("tst", ov, 0, gsrc, bw) if mn == "ANDS" else (_BcfFlags("cmp", lv, rv, gsrc, bw) if mn == "SUBS" else (None if sets_flags else last_bcf))
                 else:
@@ -1139,20 +1259,21 @@ def _eval_block_local(
             continue
         if mn in ("CMP", "TST", "TEST") and len(ops) >= 2:
             lr, rr, rimm = _canon_reg(ops[0], arch=arch), _canon_reg(ops[1], arch=arch), _parse_int(ops[1])
-            lv, rv = _op_val(ops[0], lr), (rimm if rimm is not None else _op_val(ops[1], rr))
-            gsrc = (reg_guard.get(lr) if lr else None) or (reg_guard.get(rr) if rr else None)
             mask, bw = (_MASK64, 64) if (_is_64bit_reg(ops[0]) or _is_64bit_reg(ops[1])) else (_MASK32, 32)
+            lv = _op_val(ops[0], lr)
+            rv = _lsl_operand(rimm if rimm is not None else _op_val(ops[1], rr), ops, 2, mask)
+            gsrc = (reg_guard.get(lr, no_guards) if lr else no_guards) | (reg_guard.get(rr, no_guards) if rr else no_guards)
             last_bcf = (
                 (_BcfFlags("tst", (lv & rv) & mask, 0, gsrc, bw) if mn in ("TST", "TEST") else _BcfFlags("cmp", lv, rv, gsrc, bw))
-                if (gsrc is not None and isinstance(lv, int) and isinstance(rv, int))
+                if (gsrc and isinstance(lv, int) and isinstance(rv, int))
                 else None
             )
             continue
-        if mn in _FLAG_SETTING_MNEMONICS:
+        if mn in _FLAG_SETTING_MNEMONICS or (arch == "x86" and mn in _X86_FLAG_ALU):
             last_bcf = None
         if (cb := _extract_cond_branch(mn)) is not None and last_bcf is not None and len(succs) >= 2:
             if (taken := _eval_cond(cb, last_bcf)) is not None:
-                _record_bcf(taken, insn, last_bcf.guard_addr, _negate_cond(cb), cb)
+                _record_bcf(taken, insn, last_bcf.guards, _negate_cond(cb), cb)
             continue
         if mn in ("CBZ", "CBNZ", "TBZ", "TBNZ") and len(succs) >= 2 and len(ops) >= (3 if mn[0] == "T" else 2):
             tr = _canon_reg(ops[0], arch=arch)
@@ -1170,6 +1291,7 @@ def _eval_block_local(
             for rk in caller_saved:
                 _kill(rk)
             slot_vals.clear()
+            slot_guard.clear()
             continue
         if ops and mn not in (_UNCOND_BRANCH_MNEMONICS | _RET_MNEMONICS | _INDIRECT_BRANCH_MNEMONICS | {"BX"}):
             if (md := _canon_reg(ops[0], arch=arch)) is not None:
@@ -1375,11 +1497,22 @@ def _step_block_sym_state(
 ) -> list[_ObservedBranchEvent]:
     events: list[_ObservedBranchEvent] = []
     caller_saved = _CALLER_SAVED.get(arch, _CALLER_SAVED["arm64"])
+    pending_wb: str | None = None
+    slot_width: dict[str, int] = {}
     for raw in block.instructions:
+        if pending_wb is not None:
+            if pending_wb in _STACK_BASES:
+                state.slot_vals.clear()
+                slot_width.clear()
+            elif (wb_rk := _canon_reg(pending_wb, arch=arch)) is not None:
+                state.kill(wb_rk, mark_killed=True)
+            pending_wb = None
         insn = _coerce_instruction(raw)
         mn, ops = insn.mnemonic.upper(), _split_operands(insn.operands)
         if mn in _PAC_MNEMONICS or mn in _NOP_MNEMONICS:
             continue
+        if mn in _LOAD_MNEMONICS or mn in _PAIR_LOAD_MNEMONICS or _is_arm_store(mn, arch):
+            pending_wb = _writeback_base(ops)
         if mn in ("ADRP", "ADR") and len(ops) >= 2:
             if (dst := _canon_reg(ops[0], arch=arch)) is not None:
                 state.set_field(dst, state.reg_addr, _parse_addr_token(ops[1]))
@@ -1458,16 +1591,33 @@ def _step_block_sym_state(
                     new_v = _apply_unary_to_val(src_v, lambda v, shift=lsb, m=wm: (v >> shift) & m)
                 state.set_field(dst, state.reg_vals, new_v)
             continue
-        if mn in _STORE_MNEMONICS and len(ops) >= 2:
-            src_r, slot = _canon_reg(ops[0], arch=arch), _canon_stack_slot(ops[-1])
+        if _is_arm_store(mn, arch) and len(ops) >= 2:
+            mi = _mem_operand_index(ops)
+            slot = _canon_stack_slot(ops[mi])
             if slot is not None:
-                if src_r is not None and src_r in state.reg_vals:
-                    state.slot_vals[slot] = state.reg_vals[src_r]
-                else:
-                    state.slot_vals.pop(slot, None)
+                pair = mn in {"STP", "STNP", "STXP", "STLXP"}
+                data = ops[max(0, mi - (2 if pair else 1)):mi]
+                total = _store_access_width(mn, ops)
+                step, pos = max(1, total // max(1, len(data))), _slot_pos(slot)
+                if pos is not None:
+                    for other in list(state.slot_vals):
+                        op = _slot_pos(other)
+                        if op is not None and op[0] == pos[0] and max(op[1], pos[1]) < min(op[1] + slot_width.get(other, 4), pos[1] + total):
+                            state.slot_vals.pop(other, None)
+                plain = mn.startswith("ST") and not mn.startswith(("STXR", "STLXR", "STXP", "STLXP")) and step in (4, 8)
+                for n, tok in enumerate(data):
+                    key = slot if (n == 0 or pos is None) else _format_stack_slot(pos[0], pos[1] + n * step)[0]
+                    src_r = _canon_reg(tok, arch=arch)
+                    slot_width[key] = step
+                    if plain and src_r is not None and src_r in state.reg_vals:
+                        state.slot_vals[key] = state.reg_vals[src_r]
+                    else:
+                        state.slot_vals.pop(key, None)
+            for tok in _store_result_regs(mn, ops):
+                state.kill(_canon_reg(tok, arch=arch), mark_killed=True)
             continue
-        if mn in _LOAD_MNEMONICS and len(ops) >= 2:
-            if mn == "LDP" and len(ops) >= 3:
+        if (mn in _LOAD_MNEMONICS or mn in _PAIR_LOAD_MNEMONICS) and len(ops) >= 2:
+            if mn in _PAIR_LOAD_MNEMONICS and len(ops) >= 3:
                 state.kill(_canon_reg(ops[0], arch=arch), mark_killed=True)
                 state.kill(_canon_reg(ops[1], arch=arch), mark_killed=True)
                 continue
@@ -2105,6 +2255,7 @@ def _discover_dispatcher_in_scc(
     bw = 64 if bw_votes.get(64, 0) > bw_votes.get(32, 0) else 32
     mask = _MASK64 if bw == 64 else _MASK32
     raw_targets: dict[int, int] = {}
+    conflicts: set[int] = set()
     for ms in switch_matches.values():
         for sr, ss, cv, eq_t, _ in ms:
             if eq_t is None:
@@ -2114,7 +2265,11 @@ def _discover_dispatcher_in_scc(
                     continue
             elif state_reg is not None and sr != state_reg:
                 continue
-            raw_targets[cv & mask] = eq_t
+            key_v = cv & mask
+            if raw_targets.setdefault(key_v, eq_t) != eq_t:
+                conflicts.add(key_v)
+    for key_v in conflicts:
+        raw_targets.pop(key_v, None)
     if len(raw_targets) < require_min_cases:
         return None
 
@@ -2130,6 +2285,10 @@ def _discover_dispatcher_in_scc(
 
 def _store_access_width(mn: str, ops: list[str]) -> int:
     up = mn.split(".", 1)[0].upper()
+    if ops and (fp := _FP_REG_RE.match(ops[0].strip())):
+        return _FP_WIDTH[fp.group(1).lower()] * (2 if up in ("STP", "STNP") else 1)
+    if up.startswith(("ST1", "ST2", "ST3", "ST4")) or (ops and ops[0].lstrip().startswith("{")):
+        return 64
     if up.endswith("B"):
         return 1
     if up.endswith("H"):
@@ -2190,9 +2349,16 @@ def _filter_unwritten_bss_guards(
     # Pass 1: record widest load span per guard across the function
     for blk in blocks:
         reg_addr: dict[str, int] = {}
+        pending_wb: str | None = None
         for raw in blk.instructions:
+            if pending_wb is not None:
+                if (wb_rk := _canon_reg(pending_wb, arch=arch)) is not None:
+                    reg_addr.pop(wb_rk, None)
+                pending_wb = None
             insn = _coerce_instruction(raw)
             mn, ops = insn.mnemonic.upper(), _insn_operands(insn)
+            if mn in _LOAD_MNEMONICS or mn in _PAIR_LOAD_MNEMONICS or _is_arm_store(mn, arch):
+                pending_wb = _writeback_base(ops)
             if mn in ("ADRP", "ADR") and len(ops) >= 2 and (dst := _canon_reg(ops[0], arch=arch)) is not None:
                 if (addr := _parse_addr_token(ops[1])) is not None:
                     reg_addr[dst] = addr
@@ -2237,13 +2403,21 @@ def _filter_unwritten_bss_guards(
     for blk in blocks:
         reg_addr = {}
         reg_const: dict[str, int] = {}
+        pending_wb = None
         for raw in blk.instructions:
             if not remaining:
                 return set()
+            if pending_wb is not None:
+                if (wb_rk := _canon_reg(pending_wb, arch=arch)) is not None:
+                    reg_addr.pop(wb_rk, None)
+                    reg_const.pop(wb_rk, None)
+                pending_wb = None
             insn = _coerce_instruction(raw)
             mn, ops = insn.mnemonic.upper(), _insn_operands(insn)
             if mn in _PAC_MNEMONICS or mn in _NOP_MNEMONICS:
                 continue
+            if mn in _LOAD_MNEMONICS or mn in _PAIR_LOAD_MNEMONICS or _is_arm_store(mn, arch):
+                pending_wb = _writeback_base(ops)
             if mn in ("ADRP", "ADR") and len(ops) >= 2 and (dst := _canon_reg(ops[0], arch=arch)) is not None:
                 reg_const.pop(dst, None)
                 if (addr := _parse_addr_token(ops[1])) is not None:
@@ -2263,20 +2437,30 @@ def _filter_unwritten_bss_guards(
                 else:
                     reg_const.pop(dst, None)
                 continue
-            is_x86_mem_store = mn in ("MOV", "MOVZ") and len(ops) >= 2 and _is_mem_operand(ops[0])
-            is_arm_store = mn in _ALL_STORE_MNEMONICS and len(ops) >= 2
+            is_x86_mem_store = (
+                arch == "x86"
+                and bool(ops)
+                and _is_mem_operand(ops[0])
+                and mn not in (_CALL_MNEMONICS | {"CMP", "TEST", "PUSH", "JMP"})
+            )
+            is_arm_store = _is_arm_store(mn, arch) and bool(ops)
             if is_x86_mem_store or is_arm_store:
-                mem_idx = 0 if is_x86_mem_store else (len(ops) - 1)
+                mem_idx = 0 if is_x86_mem_store else _mem_operand_index(ops)
                 mem_op = ops[mem_idx]
+                if is_arm_store:
+                    for tok in _store_result_regs(mn, ops):
+                        if (rk := _canon_reg(tok, arch=arch)) is not None:
+                            reg_addr.pop(rk, None)
+                            reg_const.pop(rk, None)
                 if _insn_operand_stack_slot(insn, mem_idx, mem_op)[0] is not None:
                     continue
-                sw = _store_access_width(mn, ops)
+                sw = 64 if (is_x86_mem_store and mn not in ("MOV", "MOVZ")) else _store_access_width(mn, ops)
                 br, idx_reg, off, shift = _parse_indexed_mem_operand(mem_op, arch=arch)
                 if br is not None and br in reg_addr:
                     if idx_reg is None and off is not None:
                         eff = reg_addr[br] + off
                         _prune_span(eff, eff + sw)
-                    elif idx_reg is not None and shift is not None and (idx_reg == "zr" or idx_reg in reg_const):
+                    elif idx_reg is not None and shift is not None and "XTW" not in mem_op.upper() and (idx_reg == "zr" or idx_reg in reg_const):
                         idx_v = 0 if idx_reg == "zr" else reg_const[idx_reg]
                         eff = reg_addr[br] + (idx_v << shift)
                         _prune_span(eff, eff + sw)
@@ -2479,7 +2663,7 @@ def strip_ollvm_cfg(
     for a in ordered_addrs:
         if a not in skeleton and a != entry_addr and len(ss := adj.get(a, [])) == 1 and ss[0] in skel_to_disp:
             td, ev = skel_to_disp[ss[0]], eval_by_addr[a]
-            if _is_pure_state_glue_block(block_map[a], ev, td.skeleton_addrs, adj):
+            if not ev.state_guards and _is_pure_state_glue_block(block_map[a], ev, td.skeleton_addrs, adj):
                 assert isinstance(ev.state_value, int)
                 glue_map[a] = (td, ev.state_value & td.state_mask)
 
@@ -2507,8 +2691,8 @@ def strip_ollvm_cfg(
         for b in [block_map[a]] for kept, stripped in [_strip_state_instructions(b, eval_by_addr[a], skeleton, adj)]
     ]
 
-    def _bcf_evidence(guard_addr: int | None) -> str:
-        return "proved_complete" if (guard_addr is not None and guard_addr in proved_guards) else "inferred"
+    def _bcf_evidence(used: frozenset[int]) -> str:
+        return "proved_complete" if used and used <= proved_guards else "inferred"
 
     def _emit_state(
         src: int,
@@ -2518,7 +2702,7 @@ def strip_ollvm_cfg(
         is_cond: bool,
         cond: str | None = None,
         bcf: bool = False,
-        evidence: str = "proved_complete",
+        evidence: str,
     ) -> Edge:
         mask = disp.state_mask
         if sv is not None and (m := sv & mask) in disp.state_map:
@@ -2540,26 +2724,29 @@ def strip_ollvm_cfg(
         blk, ev, succs = block_map[addr], eval_by_addr[addr], listing_adj[addr]
         if ev.bcf_live_dst is not None and ev.bcf_dead_dst is not None:
             reason = f"zero_write_bss_guard:0x{ev.bcf_guard_addr:x}" if ev.bcf_guard_addr is not None else "zero_write_bss_guard"
-            bcf_ev = _bcf_evidence(ev.bcf_guard_addr)
+            bcf_ev = _bcf_evidence(ev.bcf_guards)
             recovered_edges.extend([
                 Edge(addr, _follow_glue(ev.bcf_live_dst, bump=True), "resolved", None, None, "bcf_folded", "ghidra_listing", bcf_ev),
                 Edge(addr, _follow_glue(ev.bcf_dead_dst), "bcf_pruned", ev.bcf_dead_cond, None, reason, "ghidra_listing", bcf_ev),
             ])
         elif succs and all(s in skeleton for s in succs) and disp_ctxs:
             td, sv = skel_to_disp[succs[0]], ev.state_value
+            state_ev = _bcf_evidence(ev.state_guards) if ev.state_guards else "proved_complete"
             if isinstance(sv, _CondState):
-                if ev.bcf_cond_result is not None:
-                    lv, dv = (sv.true_val, sv.false_val) if ev.bcf_cond_result else (sv.false_val, sv.true_val)
-                    dc = _negate_cond(sv.condition) if ev.bcf_cond_result else sv.condition
-                    bcf_ev = _bcf_evidence(ev.bcf_guard_addr)
+                if sv.taken is not None:
+                    lv, dv = (sv.true_val, sv.false_val) if sv.taken else (sv.false_val, sv.true_val)
+                    dc = _negate_cond(sv.condition) if sv.taken else sv.condition
                     recovered_edges.extend([
-                        _emit_state(addr, td, lv, is_cond=False, evidence=bcf_ev),
-                        _emit_state(addr, td, dv, is_cond=True, cond=dc, bcf=True, evidence=bcf_ev),
+                        _emit_state(addr, td, lv, is_cond=False, evidence=state_ev),
+                        _emit_state(addr, td, dv, is_cond=True, cond=dc, bcf=True, evidence=state_ev),
                     ])
                 else:
-                    recovered_edges.extend([_emit_state(addr, td, sv.true_val, is_cond=True, cond=sv.condition), _emit_state(addr, td, sv.false_val, is_cond=True, cond=_negate_cond(sv.condition))])
+                    recovered_edges.extend([
+                        _emit_state(addr, td, sv.true_val, is_cond=True, cond=sv.condition, evidence=state_ev),
+                        _emit_state(addr, td, sv.false_val, is_cond=True, cond=_negate_cond(sv.condition), evidence=state_ev),
+                    ])
             elif isinstance(sv, int):
-                recovered_edges.append(_emit_state(addr, td, sv, is_cond=False))
+                recovered_edges.append(_emit_state(addr, td, sv, is_cond=False, evidence=state_ev))
             else:
                 recovered_edges.append(Edge(addr, None, "unknown", None, None, "unresolved_dynamic_state", "static_cff", "unresolved"))
         elif succs:
@@ -2569,7 +2756,7 @@ def strip_ollvm_cfg(
             for dst in succs:
                 ec = (bc if dst == bt else _negate_cond(bc)) if (is_multi and bc and bt is not None) else None
                 if dst in glue_map:
-                    recovered_edges.append(_emit_state(addr, *glue_map[dst], is_cond=is_multi, cond=ec))
+                    recovered_edges.append(_emit_state(addr, *glue_map[dst], is_cond=is_multi, cond=ec, evidence="proved_complete"))
                 elif dst not in skeleton:
                     recovered_edges.append(Edge(addr, dst, "conditional" if is_multi else "resolved", ec, None, None, "ghidra_listing", "observed"))
                 else:
@@ -2721,6 +2908,28 @@ def _synthesize_from_truth_table(truth_table: list[int], variables: Sequence[str
     return _format_linear_terms(factored, c0)
 
 
+def _mba_kind(node: ast.AST) -> str | None:
+    """Return 'bitwise', 'linear', or None; truth-table identity holds for linear MBAs."""
+    if isinstance(node, ast.Expression):
+        return _mba_kind(node.body)
+    if not any(isinstance(n, ast.Name) for n in ast.walk(node)):
+        return "bitwise"
+    if isinstance(node, ast.Name):
+        return "bitwise"
+    if isinstance(node, ast.UnaryOp):
+        kind = _mba_kind(node.operand)
+        return kind if isinstance(node.op, (ast.Invert, ast.UAdd)) else ("linear" if kind else None)
+    if not isinstance(node, ast.BinOp):
+        return None
+    left, right = _mba_kind(node.left), _mba_kind(node.right)
+    if isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
+        return "bitwise" if left == right == "bitwise" else None
+    if isinstance(node.op, ast.Mult):
+        has_const = any(not any(isinstance(n, ast.Name) for n in ast.walk(s)) for s in (node.left, node.right))
+        return "linear" if has_const and left and right else None
+    return "linear" if left and right else None
+
+
 def simplify_linear_mba(expr: str) -> dict[str, Any]:
     """Simplify a linear Mixed Boolean-Arithmetic (MBA) expression over ``k <= 4`` variables."""
     original = expr.strip()
@@ -2740,8 +2949,17 @@ def simplify_linear_mba(expr: str) -> dict[str, Any]:
         _eval_ast_u64(orig_tree, env) == _eval_ast_u64(cand_tree, env)
         for vec in _MBA_VERIFY_VECTORS for env in [{variables[b]: vec[b] for b in range(k)}]
     )
-    verified = eq_vecs == len(_MBA_VERIFY_VECTORS)
-    return {"original": original, "simplified": candidate if verified else original, "verified": verified, "variables": variables, "equivalent_vectors": eq_vecs}
+    sampled = eq_vecs == len(_MBA_VERIFY_VECTORS)
+    linear = _mba_kind(orig_tree) is not None
+    verified = sampled and linear
+    return {
+        "original": original,
+        "simplified": candidate if verified else original,
+        "verified": verified,
+        "proof": "linear_identity" if verified else ("sampled_only" if sampled else "none"),
+        "variables": variables,
+        "equivalent_vectors": eq_vecs,
+    }
 
 
 @dataclass(frozen=True, slots=True)

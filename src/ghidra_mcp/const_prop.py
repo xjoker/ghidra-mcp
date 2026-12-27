@@ -185,7 +185,7 @@ def _collect_branch_targets(
                 break
         if (word & 0x7C000000) == 0x14000000:
             off = _sext(word & 0x03FFFFFF, 26)
-        elif (word & 0xFF000010) == 0x54000000 or (word & 0x7E000000) == 0x34000000:
+        elif (word & 0xFF000000) == 0x54000000 or (word & 0x7E000000) == 0x34000000:
             off = _sext((word >> 5) & 0x7FFFF, 19)
         elif (word & 0x7E000000) == 0x36000000:
             off = _sext((word >> 5) & 0x3FFF, 14)
@@ -197,6 +197,10 @@ def _collect_branch_targets(
 
 
 def _clear_written_gprs_for_unhandled(regs: dict[int, _TrackedReg], word: int) -> None:
+    from .arm64_imm import extra_gpr_writes
+
+    for reg in extra_gpr_writes(word):
+        regs.pop(reg, None)
     if any((word & m) == b for m, b in _SINGLE_RD_MASKS):
         regs.pop(word & 0x1F, None)
         return

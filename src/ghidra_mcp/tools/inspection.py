@@ -983,7 +983,28 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             min_anchor_ratio=float(min_anchor_ratio),
         )
 
-    _const_prop_fallback_cache: dict[tuple[int, str, int], const_prop.ComputedConstIndex] = {}
+    _const_prop_fallback_cache: dict[tuple[int, str, int, int], const_prop.ComputedConstIndex] = {}
+
+    def _exec_allowed_ranges(program: Any) -> set[tuple[int, int]] | None:
+        blocks = _call(_call(program, "getMemory"), "getBlocks")
+        if not blocks:
+            return None
+        ranges: set[tuple[int, int]] = set()
+        has_is_execute = False
+        for blk in blocks:
+            is_exec_fn = getattr(blk, "isExecute", None)
+            if not callable(is_exec_fn):
+                continue
+            has_is_execute = True
+            if not is_exec_fn():
+                continue
+            lo = _parse_int_address(_call(blk, "getStart"))
+            sz = _call(blk, "getSize")
+            if lo is not None and isinstance(sz, int) and sz > 0:
+                ranges.add((lo, sz))
+            elif lo is not None and (hi := _parse_int_address(_call(blk, "getEnd"))) is not None and hi >= lo:
+                ranges.add((lo, hi - lo + 1))
+        return ranges if (has_is_execute and ranges) else None
 
     class _TimedOutConstPropIndex(Exception):
         def __init__(self, idx: const_prop.ComputedConstIndex) -> None:
@@ -1026,18 +1047,23 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             raise ToolInputError(f"{label} 必须是有效的十六进制地址或非负整数")
         return parsed
 
-    def _get_const_prop_index(program_id: str, *, mirror: Any | None = None) -> const_prop.ComputedConstIndex:
+    def _get_const_prop_index(
+        program_id: str, *, mirror: Any | None = None, allowed_ranges: set[tuple[int, int]] | None = None
+    ) -> const_prop.ComputedConstIndex:
         eff_mirror = mirror if mirror is not None else _get_memory_mirror(workspace, program_id)
         if eff_mirror is None:
             return const_prop.ComputedConstIndex(())
-        cache_key = f"const_prop_index:{id(eff_mirror)}"
-        fb_key = (id(workspace), program_id, id(eff_mirror))
+        gen = search_index.get_program_generation(program_id)
+        cache_key = f"const_prop_index:{id(eff_mirror)}:gen{gen}"
+        fb_key = (id(workspace), program_id, id(eff_mirror), gen)
         if (cached_idx := _const_prop_fallback_cache.get(fb_key)) is not None:
             return cached_idx
 
         def _build() -> const_prop.ComputedConstIndex:
             status: dict[str, object] = {}
-            hits = const_prop.scan_arm64_computed_constants(eff_mirror, scan_status=status)
+            hits = const_prop.scan_arm64_computed_constants(
+                eff_mirror, allowed_ranges=allowed_ranges, scan_status=status
+            )
             return const_prop.ComputedConstIndex(hits, timed_out=bool(status.get("timed_out")))
 
         if callable(ca := getattr(workspace, "cached_artifact", None)):
@@ -1091,12 +1117,17 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             raise ToolInputError("end_address 不得小于 start_address")
 
         unscanned_reason: str | None = None
+        exec_allowed = _exec_allowed_ranges(program)
         if start_int is not None or end_int is not None:
             eff_mirror = _get_memory_mirror(workspace, program_id)
             status: dict[str, object] = {}
             if eff_mirror is not None:
                 scoped_hits = const_prop.scan_arm64_computed_constants(
-                    eff_mirror, start_address=start_int, end_address=end_int, scan_status=status
+                    eff_mirror,
+                    start_address=start_int,
+                    end_address=end_int,
+                    allowed_ranges=exec_allowed,
+                    scan_status=status,
                 )
                 index = const_prop.ComputedConstIndex(scoped_hits, timed_out=bool(status.get("timed_out")))
             elif start_int is not None and end_int is not None and (span := end_int - start_int + 4) <= 16 * 1024 * 1024:
@@ -1117,7 +1148,7 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                     else "range_exceeds_16mib_without_memory_mirror"
                 )
         else:
-            index = _get_const_prop_index(program_id)
+            index = _get_const_prop_index(program_id, allowed_ranges=exec_allowed)
 
         result: dict[str, Any] = {"limit": limit, "offset": offset}
         if start_int is not None:
@@ -1159,10 +1190,16 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             program = api.getCurrentProgram()
             data = _read_program_bytes(workspace, program_id, api, program, str(target), length)
             addr_obj, direct_xrefs = _address(api, str(target)), 0
+            unmeasured = ["nearby_xrefs", "magic_refs", "init_writes"]
             if (xc := _open_xref_cache(workspace, program_id)) is not None:
                 try:
                     if (ai := _parse_int_address(addr_obj)) is not None:
                         direct_xrefs = len(xc.query_to(ai))
+                    else:
+                        unmeasured.append("direct_xrefs")
+                except Exception:
+                    direct_xrefs = 0
+                    unmeasured.append("direct_xrefs")
                 finally:
                     xc.close()
             elif (refs := _call(_call(program, "getReferenceManager"), "getReferencesTo", addr_obj)) is not None:
@@ -1170,7 +1207,12 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                     direct_xrefs = sum(1 for _ in refs)
                 except Exception:
                     direct_xrefs = 0
-            return falsify.falsify_blob(data, address=str(target), direct_xrefs=direct_xrefs)
+                    unmeasured.append("direct_xrefs")
+            else:
+                unmeasured.append("direct_xrefs")
+            return falsify.falsify_blob(
+                data, address=str(target), direct_xrefs=direct_xrefs, unmeasured_channels=unmeasured
+            )
 
         if kind_norm == "constant":
             const_val = value if value is not None else target
@@ -1181,25 +1223,46 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             except ValueError as exc:
                 value = const_val
                 raise ToolInputError(f"无效常量值：{value}") from exc
-            workspace.get(program_id).getCurrentProgram()
+            program = workspace.get(program_id).getCurrentProgram()
             mirror, raw_hits, split_imm_hits, hash_hits = _get_memory_mirror(workspace, program_id), 0, 0, 0
+            incomplete: list[str] = [] if mirror is not None else ["memory_mirror_unavailable"]
             if mirror is not None:
-                width = 4 if parsed <= 0xFFFFFFFF else 8
-                for needle in {parsed.to_bytes(width, "little"), parsed.to_bytes(width, "big")}:
+                width = 4 if -(1 << 31) <= parsed <= 0xFFFFFFFF else 8
+                bits = parsed & ((1 << (width * 8)) - 1)
+                for needle in {bits.to_bytes(width, "little"), bits.to_bytes(width, "big")}:
                     try:
-                        res = memory_cache.search_bytes_in_mirror(mirror, needle, start_address=None, max_results=16, scan_limit=100_000)
+                        res = memory_cache.search_bytes_in_mirror(
+                            mirror,
+                            needle,
+                            start_address=None,
+                            max_results=16,
+                            scan_limit=max(1, int(getattr(mirror, "total_bytes", 100_000))),
+                        )
                         raw_hits += len(res.get("matches", ())) if isinstance(res, dict) else 0
+                        if not isinstance(res, dict) or res.get("truncated"):
+                            incomplete.append("raw_scan_truncated")
                     except Exception:
-                        pass
+                        incomplete.append("raw_scan_failed")
                 try:
                     split_imm_hits = len(arm64_imm.scan_mirror_arm64_immediates(mirror, parsed) or [])
                 except Exception:
-                    pass
+                    incomplete.append("immediate_scan_failed")
                 try:
-                    hash_hits = len(_get_const_prop_index(program_id, mirror=mirror).query(parsed))
+                    cp_index = _get_const_prop_index(
+                        program_id, mirror=mirror, allowed_ranges=_exec_allowed_ranges(program)
+                    )
+                    if getattr(cp_index, "timed_out", False):
+                        incomplete.append("const_prop_timed_out")
+                    hash_hits = len(cp_index.query(parsed))
                 except Exception:
-                    pass
-            return falsify.falsify_constant(const_val, raw_hits=raw_hits, split_imm_hits=split_imm_hits, hash_hits=hash_hits)
+                    incomplete.append("const_prop_failed")
+            return falsify.falsify_constant(
+                const_val,
+                raw_hits=raw_hits,
+                split_imm_hits=split_imm_hits,
+                hash_hits=hash_hits,
+                incomplete_reasons=tuple(dict.fromkeys(incomplete)),
+            )
 
         if kind_norm == "gf256":
             if matrix_a is None or vector_b is None:

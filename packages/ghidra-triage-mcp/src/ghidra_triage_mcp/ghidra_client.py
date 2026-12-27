@@ -142,7 +142,10 @@ def _parse_rpc_payload(
         for event_type, payload_text in _parse_sse_events(body):
             if event_type != "message" or not payload_text.strip():
                 continue
-            frame = json.loads(payload_text)
+            try:
+                frame = json.loads(payload_text)
+            except ValueError:
+                continue
             if not isinstance(frame, dict) or _is_notification_frame(frame):
                 continue
             if "result" not in frame and "error" not in frame:
@@ -367,7 +370,7 @@ class GhidraMCPClient:
                     content_type=resp.headers.get("content-type"),
                 )
             except (GhidraMCPClientError, ValueError):
-                if attempt == 0:
+                if attempt == 0 and method != "tools/call":
                     expired_sid = sid
                     continue
                 raise
@@ -383,7 +386,7 @@ class GhidraMCPClient:
                 return self._available_tools
             try:
                 rpc_resp = await self._send_rpc("tools/list", {}, label="tools/list")
-            except GhidraMCPClientError:
+            except (GhidraMCPClientError, ValueError):
                 self._available_tools = DEFAULT_FACADE_TOOLS
                 return self._available_tools
             result = rpc_resp.get("result")

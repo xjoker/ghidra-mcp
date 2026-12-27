@@ -172,7 +172,11 @@ def register_reverse_tools(registry: ToolRegistry, workspace: ProgramWorkspace, 
         defn = _parse_signature(program, fn, text)
         with program_transaction(
             program, "Set function signature",
-            persist=lambda: _save(program_id, preserve_search_index=str(fn.getName()) == old_name, preserve_memory_mirror=True),
+            persist=lambda: _save(
+                program_id,
+                preserve_search_index=str(fn.getName()) == old_name and _prototype(fn) == old_sig,
+                preserve_memory_mirror=True,
+            ),
         ):
             _apply_signature(program, fn.getEntryPoint(), defn)
         _bump_program_generation(program_id)
@@ -258,6 +262,8 @@ def register_reverse_tools(registry: ToolRegistry, workspace: ProgramWorkspace, 
     ) -> dict[str, Any]:
         if (bytes_hex is None) == (assembly is None):
             raise ToolInputError("bytes_hex 与 assembly 必须且只能提供一个")
+        from ..patch_journal import get_patch_journal
+        get_patch_journal(workspace).ensure_no_unresolved_pending(program_id)
         api = workspace.get(program_id)
         program, start = api.getCurrentProgram(), _address(api, address)
         if bytes_hex is not None:
@@ -287,11 +293,6 @@ def register_reverse_tools(registry: ToolRegistry, workspace: ProgramWorkspace, 
                     pass
 
         def _persist_patch() -> None:
-            try:
-                _save(program_id, preserve_search_index=True, preserve_memory_mirror=True)
-            except BaseException:
-                _inv_mirror()
-                raise
             inv_xref = getattr(workspace, "invalidate_xref_cache", None)
             xref_cleared = False
             if callable(inv_xref):
@@ -305,6 +306,17 @@ def register_reverse_tools(registry: ToolRegistry, workspace: ProgramWorkspace, 
                 from .listing import _resolve_xref_cache_path
                 if (xp := _resolve_xref_cache_path(workspace, program_id)) is not None:
                     xref_cache.remove_xref_cache_file(xp)
+            mark_dirty = getattr(workspace, "mark_memory_mirror_dirty", None)
+            if callable(mark_dirty):
+                try:
+                    mark_dirty(program_id)
+                except Exception:
+                    pass
+            try:
+                _save(program_id, preserve_search_index=False, preserve_memory_mirror=True)
+            except BaseException:
+                _inv_mirror()
+                raise
             gs, pfn = getattr(block, "getStart", None), getattr(workspace, "patch_memory_mirror", None)
             patched = False
             if callable(gs) and callable(pfn):
@@ -313,7 +325,14 @@ def register_reverse_tools(registry: ToolRegistry, workspace: ProgramWorkspace, 
                     patched = bool(pfn(program_id, str(bs), int(start.subtract(bs)), data))
                 except Exception:
                     patched = False
-            if not patched:
+            if patched:
+                clear_dirty = getattr(workspace, "clear_memory_mirror_dirty", None)
+                if callable(clear_dirty):
+                    try:
+                        clear_dirty(program_id)
+                    except Exception:
+                        pass
+            else:
                 _inv_mirror()
 
         with program_transaction(program, "Patch memory", persist=_persist_patch):

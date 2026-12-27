@@ -587,6 +587,16 @@ def _read_memory_bytes(api: Any, memory: Any, start_addr: Any, length: int) -> b
     if callable(get_api := getattr(api, "getBytes", None)):
         return bytes(int(b) & 0xFF for b in get_api(start_addr, length))
     if callable(get_mem := getattr(memory, "getBytes", None)):
+        jtype = None
+        try:
+            import jpype  # type: ignore[import-not-found]
+            jtype = jpype
+        except ImportError:
+            jtype = None
+        if jtype is not None and isinstance(memory, jtype.JObject):
+            jbuf = jtype.JArray(jtype.JByte)(length)
+            n = int(get_mem(start_addr, jbuf))
+            return bytes(int(jbuf[i]) & 0xFF for i in range(max(0, min(n, length))))
         buf = bytearray(length)
         get_mem(start_addr, buf)
         return bytes(buf)
@@ -1118,10 +1128,15 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
     def _persist_created_fns(program_id: str, metas: list[dict[str, Any]], *, defer_save: bool = False) -> None:
         synced = _sync_search_index(workspace, program_id, lambda db: all(bool(search_index.insert_function(db, m["entry_point"], m["name"], signature=m["signature"], external=m["external"], thunk=m["thunk"])) for m in metas)) if metas else True
         if defer_save:
+            _call(workspace, "invalidate_decompile_cache", program_id)
             _schedule_deferred_save(workspace, program_id, preserve_search_index=synced)
         else:
             prev_preserve = _cancel_deferred_save(workspace, program_id)
-            _save_program(workspace, program_id, preserve_search_index=synced and prev_preserve, preserve_memory_mirror=True)
+            try:
+                _save_program(workspace, program_id, preserve_search_index=synced and prev_preserve, preserve_memory_mirror=True)
+            except BaseException:
+                _call(workspace, "invalidate_search_index", program_id)
+                raise
 
     def function_create(
         program_id: str, address: str | list[Any] | None = None, name: str | None = None,
@@ -1293,13 +1308,22 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         if (function := api.getFunctionAt(_address(api, address))) is None:
             raise ToolInputError(f"地址不是函数入口：{address}")
         entry_point = str(function.getEntryPoint())
+
+        def _persist_delete() -> None:
+            synced = _sync_search_index(workspace, program_id, lambda db: search_index.delete_function(db, entry_point))
+            try:
+                _save_program(
+                    workspace, program_id,
+                    preserve_search_index=synced,
+                    preserve_memory_mirror=True,
+                )
+            except BaseException:
+                _call(workspace, "invalidate_search_index", program_id)
+                raise
+
         with program_transaction(
             api.getCurrentProgram(), "Delete function",
-            persist=lambda: _save_program(
-                workspace, program_id,
-                preserve_search_index=_sync_search_index(workspace, program_id, lambda db: search_index.delete_function(db, entry_point)),
-                preserve_memory_mirror=True,
-            ),
+            persist=_persist_delete,
         ):
             api.removeFunction(function)
         _gen_bump(program_id)
@@ -1421,6 +1445,17 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             for item in list(edges or []) + list(indirect_branches or []) + list(observed_edges or [])
             if isinstance(item, dict) and isinstance((lvl := item.get("evidence_level")), str) and lvl.strip().lower() in _evidence_store.EVIDENCE_LEVELS
         ]
+        strip_levels = {
+            "proved_complete": "proved_complete",
+            "inferred": "heuristic",
+            "partial": "heuristic",
+            "observed": "heuristic",
+        }
+        edge_levels += [
+            strip_levels[ev]
+            for item in list(edges or []) + list(indirect_branches or []) + list(observed_edges or [])
+            if isinstance(item, dict) and (ev := str(item.get("evidence") or "").strip().lower()) in strip_levels
+        ]
         effective_level = _evidence_store.weakest_level(explicit_level, evidence_run.evidence_level if evidence_run is not None else None, *edge_levels)
         note_prefix = f"[deobf:{effective_level}] logical CFG edge -> " if effective_level else _DEOBF_NOTE_PREFIX
         provenance = {k: v for k, v in (("evidence_level", effective_level), ("evidence_run_id", evidence_run.run_id if evidence_run else None)) if v}
@@ -1430,7 +1465,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         listing_obj = _call(program, "getListing")
         can_verify = listing_obj is not None and callable(getattr(listing_obj, "getInstructionAt", None))
         raw_items: list[tuple[Any, Any, str | None]] = []
-        skipped_unresolved = 0
+        skipped_unresolved = skipped_pruned = skipped_advisory = 0
         dst_addr_keys, dst_offset_keys = ("target_addr", "dst", "dst_addr", "to_addr", "to", "target"), ("dst_offset", "target_offset")
 
         def _resolve_edge_addr(item: dict[str, Any], addr_keys: tuple[str, ...], offset_keys: tuple[str, ...]) -> Any | None:
@@ -1451,6 +1486,13 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             if not isinstance(items, list):
                 raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
             for item in items:
+                if isinstance(item, dict):
+                    if str(item.get("status") or "").strip().lower() in {"bcf_pruned", "unknown"}:
+                        skipped_pruned += 1
+                        continue
+                    if item.get("advisory") is True:
+                        skipped_advisory += 1
+                        continue
                 if not isinstance(item, dict) or (src_addr := _resolve_edge_addr(item, ("br_addr", "src", "from_addr", "from", "source"), ("br_offset", "src_offset"))) is None:
                     raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
                 hint = _edge_kind_hint(item, source_list)
@@ -1510,7 +1552,10 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         verified_count = sum(1 for e in physical_entries if e["verified"])
         classification = {
             "verified_physical_refs": verified_count, "unverified_physical_refs": len(physical_entries) - verified_count,
-            "logical_edges": len(logical_entries), "thumb_normalized": thumb_normalized, "skipped_unresolved_edges": skipped_unresolved,
+            "logical_edges": len(logical_entries), "thumb_normalized": thumb_normalized,
+            "skipped_unresolved_edges": skipped_unresolved,
+            "skipped_pruned_edges": skipped_pruned,
+            "skipped_advisory_edges": skipped_advisory,
         }
         if dry_run:
             return {"dry_run": True, "planned_refs": planned_refs, "planned_logical_edges": planned_logical, **classification, "plan_hash": plan_hash, "current_generation": current_generation, **provenance}
@@ -1589,7 +1634,10 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         body_expansion_skipped: list[dict[str, Any]] = []
         op_id, provisional_generation = uuid.uuid4().hex, current_generation + 1
 
+        deobf_save_failed = False
+
         def _persist_deobf() -> None:
+            nonlocal deobf_save_failed
             journal.record_operation(
                 program_id,
                 action="apply_deobfuscation",
@@ -1601,15 +1649,21 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 status="pending",
                 program_instance_id=program_instance_id,
             )
+            _call(workspace, "invalidate_xref_cache", program_id)
             try:
                 _save_program(workspace, program_id, preserve_search_index=True, preserve_memory_mirror=True)
             except BaseException:
-                with suppress(Exception):
-                    journal.mark_reverted(program_id, op_id)
+                deobf_save_failed = True
                 raise
             _invalidate(program_id, mirror=False)
 
-        with program_transaction(program, "Apply deobfuscation", persist=_persist_deobf):
+        def _deobf_rolled_back() -> None:
+            if deobf_save_failed:
+                journal.mark_reverted(program_id, op_id)
+
+        with program_transaction(
+            program, "Apply deobfuscation", persist=_persist_deobf, on_rollback=_deobf_rolled_back
+        ):
             _ensure_program_instance_id(program, write_in_tx=True)
             with _suppress_program_events(program):
                 for entry in physical_entries:
@@ -1832,7 +1886,10 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         user_source, plate_type = _user_defined_source(), _comment_type("plate")
         op_id, provisional_generation = uuid.uuid4().hex, current_generation + 1
 
+        unpack_save_failed = False
+
         def _persist_unpack() -> None:
+            nonlocal unpack_save_failed
             journal.record_operation(
                 program_id,
                 action="apply_unpack",
@@ -1845,15 +1902,21 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 status="pending",
                 program_instance_id=program_instance_id,
             )
+            _call(workspace, "invalidate_xref_cache", program_id)
             try:
                 _save_program(workspace, program_id)
             except BaseException:
-                with suppress(Exception):
-                    journal.mark_reverted(program_id, op_id)
+                unpack_save_failed = True
                 raise
             _invalidate(program_id, mirror=True)
 
-        with program_transaction(program, "Apply unpack", persist=_persist_unpack):
+        def _unpack_rolled_back() -> None:
+            if unpack_save_failed:
+                journal.mark_reverted(program_id, op_id)
+
+        with program_transaction(
+            program, "Apply unpack", persist=_persist_unpack, on_rollback=_unpack_rolled_back
+        ):
             _ensure_program_instance_id(program, write_in_tx=True)
             with _suppress_program_events(program):
                 for patch, expected_final_bytes in zip(resolved_patches, final_patch_slices, strict=True):
@@ -1893,8 +1956,16 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                         created_fn = True
                     elif (old_name := str(fn.getName())) != clean_name:
                         fn.setName(clean_name, user_source)
+                    previous_plate = _get_comment_text(listing, fn_addr, plate_type)
                     _call(listing, "setComment", fn_addr, plate_type, native["plate_comment"])
-                    renamed_symbols_recorded.append({"address": str(fn_addr), "old_name": old_name, "new_name": clean_name, "created_function": created_fn})
+                    renamed_symbols_recorded.append({
+                        "address": str(fn_addr),
+                        "old_name": old_name,
+                        "new_name": clean_name,
+                        "created_function": created_fn,
+                        "plate": native["plate_comment"],
+                        "previous_plate": previous_plate,
+                    })
 
         generation_after = _gen_bump(program_id)
         op = journal.mark_applied(program_id, op_id, generation_after=generation_after) or {"op_id": op_id}
@@ -1986,10 +2057,20 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             target_byte_spans.append((start_off, start_off + raw_size))
             parsed_patches.append((resolved_patch_addr, start_off, raw_size, orig_bytes, patched_bytes))
 
-        if target_byte_spans:
+        def _resource_keys(rec: dict[str, Any]) -> set[tuple[str, str]]:
+            keys = {("sym", str(s.get("address"))) for s in rec.get("renamed_symbols") or () if isinstance(s, dict)}
+            return keys | {
+                ("body", str(r.get("from_addr")))
+                for r in rec.get("added_refs") or ()
+                if isinstance(r, dict) and r.get("ref_type") == _REC_BODY_EXPANSION
+            }
+
+        target_keys = _resource_keys(op)
+        if target_byte_spans or target_keys:
             ordered_ops = journal.list_operations(program_id, include_reverted=True)
             ordered_ops.sort(
                 key=lambda r: (
+                    r["seq"] if type(r.get("seq")) is int else 0,
                     str(r.get("created_at") or ""),
                     int(r.get("generation_before", 0) or 0),
                     int(r.get("generation_after", 0) or 0),
@@ -2013,7 +2094,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 if item_inst_id is not None and item_inst_id != cur_instance_id:
                     continue
                 is_reverted = bool(item_op.get("reverted") or item_op.get("status") == "reverted")
-                if not is_reverted and item_op.get("status", "applied") in {"applied", "pending"}:
+                if not is_reverted and item_op.get("status", "applied") in {"applied", "pending", "reverting"}:
+                    if target_keys and (target_keys & _resource_keys(item_op)):
+                        raise ToolInputError("存在后续未回滚的同一符号或函数体变更，请先按逆序回滚较新的操作")
                     for mp in item_op.get("memory_patches") or ():
                         if not isinstance(mp, dict):
                             continue
@@ -2038,30 +2121,84 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             if not seen_target:
                 raise PatchJournalError(f"补丁日志状态不一致，未能定位待回滚操作顺序：program_id={program_id}")
 
-        validated_memory_patches: list[tuple[Any, bytes]] = []
-        for resolved_patch_addr, start_off, raw_size, orig_bytes, patched_bytes in parsed_patches:
-            if patched_bytes is not None:
-                blk_live = memory.getBlock(resolved_patch_addr)
-                if blk_live is None or not _block_flags(blk_live)[0]:
-                    raise PatchJournalError(
-                        f"目标内存段当前未初始化或不存在，与补丁写入后状态不匹配，拒绝回滚：program_id={program_id}"
-                    )
-                live_bytes = _read_memory_bytes(api, memory, resolved_patch_addr, raw_size)
-                if live_bytes != patched_bytes and not (op.get("status") == "pending" and live_bytes == orig_bytes):
-                    raise PatchJournalError(
-                        f"当前内存字节与补丁写入后的期望字节不匹配，拒绝回滚以免覆盖无关数据：program_id={program_id}"
-                    )
-            validated_memory_patches.append((resolved_patch_addr, orig_bytes))
+        unresolved = op.get("status") in {"pending", "reverting"}
+        baselines = (
+            _compute_final_patch_slices([{"target_va": off, "data": orig} for _, off, _, orig, _ in parsed_patches])
+            if parsed_patches
+            else []
+        )
+        has_checked_bytes = any(p[4] is not None for p in parsed_patches)
+        at_final = at_baseline = True
+        for (resolved_patch_addr, _start_off, raw_size, _orig_bytes, patched_bytes), base_bytes in zip(
+            parsed_patches, baselines, strict=True
+        ):
+            if patched_bytes is None:
+                continue
+            blk_live = memory.getBlock(resolved_patch_addr)
+            is_init = blk_live is not None and _block_flags(blk_live)[0]
+            if blk_live is None or (not is_init and not unresolved):
+                raise PatchJournalError(
+                    f"目标内存段当前未初始化或不存在，与补丁写入后状态不匹配，拒绝回滚：program_id={program_id}"
+                )
+            if not is_init:
+                at_final = False
+                at_baseline = at_baseline and not any(base_bytes)
+                continue
+            live_bytes = _read_memory_bytes(api, memory, resolved_patch_addr, raw_size)
+            at_final = at_final and (live_bytes == patched_bytes)
+            at_baseline = at_baseline and (live_bytes == base_bytes)
+        if has_checked_bytes and not at_final and not (unresolved and at_baseline):
+            raise PatchJournalError(
+                f"当前内存字节与补丁写入后的期望字节不匹配，拒绝回滚以免覆盖无关数据：program_id={program_id}"
+            )
+        if has_checked_bytes and not at_final:
+            _call(workspace, "invalidate_xref_cache", program_id)
+            _save_program(workspace, program_id)
+            _invalidate(program_id, mirror=True)
+            generation_after = _gen_bump(program_id)
+            journal.mark_reverted(program_id, clean_op_id)
+            return {
+                "ok": True,
+                "op_id": clean_op_id,
+                "status": "already_at_baseline",
+                "reverted_refs": 0,
+                "restored_bytes": 0,
+                "reverted_symbols": 0,
+                "reverted_notes": 0,
+                "restored_bodies": 0,
+                "cleared_disassembly": 0,
+                "skipped_symbols": [],
+                "generation": generation_after,
+            }
+        validated_memory_patches: list[tuple[Any, bytes]] = [
+            (patch[0], base_bytes) for patch, base_bytes in zip(parsed_patches, baselines, strict=True)
+        ]
 
         reverted_refs = restored_bytes = reverted_symbols = reverted_notes = restored_bodies = cleared_disassembly = 0
+        skipped_symbols: list[str] = []
+        revert_save_failed = False
 
         def _persist_revert() -> None:
-            _save_program(workspace, program_id)
+            nonlocal revert_save_failed
+            journal.mark_reverting(program_id, clean_op_id)
+            _call(workspace, "invalidate_xref_cache", program_id)
+            try:
+                _save_program(workspace, program_id)
+            except BaseException:
+                revert_save_failed = True
+                raise
             _invalidate(program_id, mirror=bool(op.get("memory_patches")))
 
-        with program_transaction(program, "Revert patch", persist=_persist_revert):
+        def _revert_rolled_back() -> None:
+            if revert_save_failed:
+                journal.abort_reverting(program_id, clean_op_id)
+
+        with program_transaction(
+            program, "Revert patch", persist=_persist_revert, on_rollback=_revert_rolled_back
+        ):
             with _suppress_program_events(program):
                 get_refs_from, delete_ref = getattr(ref_mgr, "getReferencesFrom", None), getattr(ref_mgr, "delete", None)
+                computed_jump = _computed_jump_ref_type()
                 for ref_rec in reversed(op.get("added_refs") or []):
                     rec_kind = str(ref_rec.get("ref_type") or _REC_COMPUTED_JUMP)
                     if rec_kind == _REC_LOGICAL_NOTE:
@@ -2076,7 +2213,10 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                         src_addr, dst_addr = _address(api, str(ref_rec["from_addr"])), _address(api, str(ref_rec["to_addr"]))
                         dst_str, dst_off = str(dst_addr), _address_offset(dst_addr)
                         for ex in list(get_refs_from(src_addr) or ()):
-                            if _ref_matches_dst(ex, dst_str, dst_off):
+                            rt = _call(ex, "getReferenceType")
+                            if _ref_matches_dst(ex, dst_str, dst_off) and (
+                                rt is None or rt == computed_jump or "COMPUTED_JUMP" in str(rt)
+                            ):
                                 delete_ref(ex)
                                 reverted_refs += 1
                                 break
@@ -2086,24 +2226,35 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                     memory.setBytes(start_addr, orig_bytes)
                     restored_bytes += len(orig_bytes)
 
+                plate_type = _comment_type("plate")
                 for sym_rec in reversed(op.get("renamed_symbols") or []):
                     sym_addr = _address(api, str(sym_rec["address"]))
+                    if "plate" in sym_rec:
+                        if _get_comment_text(listing, sym_addr, plate_type) == sym_rec["plate"]:
+                            _call(listing, "setComment", sym_addr, plate_type, sym_rec.get("previous_plate"))
+                    expected_new_name = sym_rec.get("new_name")
                     if sym_rec.get("created_function"):
-                        if (fn := api.getFunctionAt(sym_addr)) is not None:
-                            api.removeFunction(fn)
-                            reverted_symbols += 1
+                        fn = api.getFunctionAt(sym_addr)
+                        if fn is None or (expected_new_name and str(fn.getName()) != expected_new_name):
+                            skipped_symbols.append(str(sym_addr))
+                            continue
+                        api.removeFunction(fn)
+                        reverted_symbols += 1
                     elif isinstance((old_name := sym_rec.get("old_name")), str) and old_name:
                         target = api.getFunctionAt(sym_addr) or (_call(_call(program, "getSymbolTable"), "getPrimarySymbol", sym_addr))
-                        if target is not None:
-                            target.setName(old_name, user_source)
-                            reverted_symbols += 1
+                        if target is None or (expected_new_name and str(target.getName()) != expected_new_name):
+                            skipped_symbols.append(str(sym_addr))
+                            continue
+                        target.setName(old_name, user_source)
+                        reverted_symbols += 1
 
         generation_after = _gen_bump(program_id)
         journal.mark_reverted(program_id, clean_op_id)
         return {
             "ok": True, "op_id": clean_op_id, "reverted_refs": reverted_refs, "restored_bytes": restored_bytes,
             "reverted_symbols": reverted_symbols, "reverted_notes": reverted_notes,
-            "restored_bodies": restored_bodies, "cleared_disassembly": cleared_disassembly, "generation": generation_after,
+            "restored_bodies": restored_bodies, "cleared_disassembly": cleared_disassembly,
+            "skipped_symbols": skipped_symbols, "generation": generation_after,
         }
 
     for definition in (

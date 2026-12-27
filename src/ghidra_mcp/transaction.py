@@ -19,6 +19,7 @@ def program_transaction(
     *,
     persist: Callable[[], None] | None = None,
     finalize: Callable[[], AbstractContextManager[Any]] | None = None,
+    on_rollback: Callable[[], None] | None = None,
 ) -> Iterator[None]:
     transaction_id = program.startTransaction(description)
     try:
@@ -42,4 +43,9 @@ def program_transaction(
             if not program.canUndo() or not _undo_matches_description(undo_name, description):
                 raise RuntimeError(f"持久化失败，且无法安全撤销事务：{description}") from None
             program.undo()
+            if on_rollback is not None:
+                try:
+                    on_rollback()
+                except Exception:
+                    _LOGGER.warning("回滚后日志更新失败（%s）", description, exc_info=True)
         raise

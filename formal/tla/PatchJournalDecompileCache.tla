@@ -25,7 +25,7 @@ VARIABLES
     dbDirty,            \* BOOLEAN (unflushed mutation)
 
     \* Persistent PatchJournal state for Op A (B0 -> B1) and Op B (on top of A)
-    opAStatus,          \* "none" | "pending" | "applied" | "reverted"
+    opAStatus,          \* "none" | "pending" | "applied" | "reverting" | "reverted"
     opAOrig,            \* "B0"
     opAPatched,         \* "B1"
     opAInst,            \* 0..MaxInst
@@ -44,13 +44,19 @@ VARIABLES
 
     \* Volatile in-memory state (wiped on CrashRestart!)
     memUntrusted,       \* BOOLEAN
-    lastReadStale       \* BOOLEAN: becomes TRUE if a read ever serves cached C for wrong dbBytes!
+    lastReadStale,      \* BOOLEAN: becomes TRUE if a read ever serves cached C for wrong dbBytes!
+    pc                  \* "idle" | "applyJ" | "applyS" | "revertJ" | "revertS"
 
 vars == <<dbBytes, dbInst, dbDirty,
           opAStatus, opAOrig, opAPatched, opAInst,
           opBStatus, opBOrig, opBPatched, opBInst,
           cacheSchemaV2, cacheEpoch, cacheHasRow, cacheRowEpoch, cacheRowBytes, diskUntrusted,
-          memUntrusted, lastReadStale>>
+          memUntrusted, lastReadStale, pc>>
+
+OpAMeta == <<opAOrig, opAPatched, opAInst>>
+OpB == <<opBStatus, opBOrig, opBPatched, opBInst>>
+CacheVars == <<cacheSchemaV2, cacheEpoch, cacheHasRow, cacheRowEpoch,
+               cacheRowBytes, diskUntrusted, memUntrusted>>
 
 ByteVals == {"B0", "B1", "B2"}
 
@@ -75,6 +81,7 @@ Init ==
     /\ diskUntrusted = FALSE
     /\ memUntrusted = FALSE
     /\ lastReadStale = FALSE
+    /\ pc = "idle"
 
 \* ---------------------------------------------------------------------------
 \* Decompile Cache Read & Populate (H3: schema v2 + epoch + persistent untrusted)
@@ -96,7 +103,7 @@ DecompileRead ==
            /\ UNCHANGED <<cacheSchemaV2, cacheEpoch, cacheHasRow, cacheRowEpoch, cacheRowBytes, diskUntrusted, memUntrusted>>
     /\ UNCHANGED <<dbBytes, dbInst, dbDirty,
                    opAStatus, opAOrig, opAPatched, opAInst,
-                   opBStatus, opBOrig, opBPatched, opBInst>>
+                   opBStatus, opBOrig, opBPatched, opBInst, pc>>
 
 DecompilePut ==
     /\ ~memUntrusted
@@ -108,7 +115,7 @@ DecompilePut ==
     /\ UNCHANGED <<dbBytes, dbInst, dbDirty,
                    opAStatus, opAOrig, opAPatched, opAInst,
                    opBStatus, opBOrig, opBPatched, opBInst,
-                   cacheEpoch, diskUntrusted, memUntrusted, lastReadStale>>
+                   cacheEpoch, diskUntrusted, memUntrusted, lastReadStale, pc>>
 
 \* Helper: Fail-closed decompile cache invalidation before saving dirty ProgramDB.
 \* Either (a) SQLite invalidation succeeds (bump epoch & purge row), OR
@@ -132,9 +139,10 @@ InvalidateCacheOk ==
        /\ UNCHANGED <<cacheSchemaV2, cacheEpoch, cacheHasRow, cacheRowEpoch, cacheRowBytes>>
 
 \* ---------------------------------------------------------------------------
-\* Patch A: two-phase pending journal before save (w7p-H2 + H3 + H4)
+\* Patch A: non-atomic two-phase pending journal -> DB save -> mark_applied
 \* ---------------------------------------------------------------------------
 ApplyOpAPending ==
+    /\ pc = "idle"
     /\ opAStatus = "none"
     /\ opBStatus = "none"
     /\ dbBytes = "B0"
@@ -142,34 +150,38 @@ ApplyOpAPending ==
     /\ opAOrig' = dbBytes
     /\ opAPatched' = "B1"
     /\ opAInst' = dbInst
-    /\ UNCHANGED <<dbBytes, dbInst, dbDirty,
-                   opBStatus, opBOrig, opBPatched, opBInst,
-                   cacheSchemaV2, cacheEpoch, cacheHasRow, cacheRowEpoch, cacheRowBytes, diskUntrusted,
-                   memUntrusted, lastReadStale>>
+    /\ pc' = "applyJ"
+    /\ UNCHANGED <<dbBytes, dbInst, dbDirty, OpB, CacheVars, lastReadStale>>
 
-ApplyOpACommit ==
-    /\ opAStatus = "pending"
-    /\ opAInst = dbInst
+ApplySaveA ==
+    /\ pc = "applyJ"
     /\ InvalidateCacheOk
-    /\ dbBytes' = "B1"
-    /\ dbDirty' = FALSE
+    /\ dbBytes' = opAPatched
+    /\ pc' = "applyS"
+    /\ UNCHANGED <<dbInst, dbDirty, opAStatus, OpAMeta, OpB, lastReadStale>>
+
+ApplyMarkA ==
+    /\ pc = "applyS"
     /\ opAStatus' = "applied"
-    /\ UNCHANGED <<dbInst, opAOrig, opAPatched, opAInst,
-                   opBStatus, opBOrig, opBPatched, opBInst, lastReadStale>>
+    /\ pc' = "idle"
+    /\ UNCHANGED <<dbBytes, dbInst, dbDirty, OpAMeta, OpB, CacheVars, lastReadStale>>
 
 \* ---------------------------------------------------------------------------
-\* Manual edit (e.g. deef -> 1122) or Patch B on top of Op A (H4 + N2)
+\* Manual edit (e.g. memory_patch) or Patch B on top of Op A (H4 + J-I)
 \* ---------------------------------------------------------------------------
 ManualEditToB2 ==
+    /\ pc = "idle"
+    /\ opAStatus \notin {"pending", "reverting"}
     /\ dbBytes = "B1"
     /\ InvalidateCacheOk
     /\ dbBytes' = "B2"
     /\ dbDirty' = FALSE
     /\ UNCHANGED <<dbInst,
                    opAStatus, opAOrig, opAPatched, opAInst,
-                   opBStatus, opBOrig, opBPatched, opBInst, lastReadStale>>
+                   opBStatus, opBOrig, opBPatched, opBInst, lastReadStale, pc>>
 
 ApplyOpB ==
+    /\ pc = "idle"
     /\ opAStatus = "applied"
     /\ opBStatus = "none"
     /\ dbBytes \in {"B1", "B2"}
@@ -180,9 +192,10 @@ ApplyOpB ==
     /\ opBStatus' = "applied"
     /\ dbBytes' = "B2"
     /\ dbDirty' = FALSE
-    /\ UNCHANGED <<dbInst, opAStatus, opAOrig, opAPatched, opAInst, lastReadStale>>
+    /\ UNCHANGED <<dbInst, opAStatus, opAOrig, opAPatched, opAInst, lastReadStale, pc>>
 
 RevertOpB ==
+    /\ pc = "idle"
     /\ opBStatus = "applied"
     /\ opBInst = dbInst
     /\ dbBytes = opBPatched
@@ -191,40 +204,54 @@ RevertOpB ==
     /\ opBStatus' = "reverted"
     /\ dbDirty' = FALSE
     /\ UNCHANGED <<dbInst, opAStatus, opAOrig, opAPatched, opAInst,
-                   opBOrig, opBPatched, opBInst, lastReadStale>>
+                   opBOrig, opBPatched, opBInst, lastReadStale, pc>>
 
-\* H4: RevertOpA enforces:
-\* 1. No active (applied) newer overlapping Op B
-\* 2. program_instance_id matches dbInst
-\* 3. live dbBytes STRICTLY equals opAPatched (or opAOrig if pending), NEVER widened by reverted Op B!
-RevertOpA ==
-    /\ opAStatus \in {"applied", "pending"}
+\* J-A: Non-atomic revert with durable "reverting" intent before DB save
+RevertIntentA ==
+    /\ pc = "idle"
+    /\ opAStatus \in {"applied", "pending", "reverting"}
     /\ opBStatus # "applied"
     /\ opAInst = dbInst
-    /\ (dbBytes = opAPatched \/ (opAStatus = "pending" /\ dbBytes = opAOrig))
+    /\ dbBytes = opAPatched
+    /\ opAStatus' = "reverting"
+    /\ pc' = "revertJ"
+    /\ UNCHANGED <<dbBytes, dbInst, dbDirty, OpAMeta, OpB, CacheVars, lastReadStale>>
+
+RevertSaveA ==
+    /\ pc = "revertJ"
     /\ InvalidateCacheOk
     /\ dbBytes' = opAOrig
+    /\ pc' = "revertS"
+    /\ UNCHANGED <<dbInst, dbDirty, opAStatus, OpAMeta, OpB, lastReadStale>>
+
+RevertMarkA ==
+    /\ \/ pc = "revertS"
+       \/ /\ pc = "idle"
+          /\ opAStatus \in {"pending", "reverting"}
+          /\ opAInst = dbInst
+          /\ dbBytes = opAOrig
     /\ opAStatus' = "reverted"
-    /\ dbDirty' = FALSE
-    /\ UNCHANGED <<dbInst, opAOrig, opAPatched, opAInst,
-                   opBStatus, opBOrig, opBPatched, opBInst, lastReadStale>>
+    /\ pc' = "idle"
+    /\ UNCHANGED <<dbBytes, dbInst, dbDirty, OpAMeta, OpB, CacheVars, lastReadStale>>
 
 \* ---------------------------------------------------------------------------
 \* ProgramDB instance replacement (H4) & Process Crash / Restart (H3)
 \* ---------------------------------------------------------------------------
 ReplaceProgramInstance ==
+    /\ pc = "idle"
     /\ dbInst < MaxInst
     /\ InvalidateCacheOk
     /\ dbInst' = dbInst + 1
     /\ dbBytes' = "B2"
     /\ dbDirty' = FALSE
     /\ UNCHANGED <<opAStatus, opAOrig, opAPatched, opAInst,
-                   opBStatus, opBOrig, opBPatched, opBInst, lastReadStale>>
+                   opBStatus, opBOrig, opBPatched, opBInst, lastReadStale, pc>>
 
 CrashRestart ==
     \* Volatile memory cleared; disk state preserved!
     /\ memUntrusted' = FALSE
     /\ lastReadStale' = FALSE
+    /\ pc' = "idle"
     /\ UNCHANGED <<dbBytes, dbInst, dbDirty,
                    opAStatus, opAOrig, opAPatched, opAInst,
                    opBStatus, opBOrig, opBPatched, opBInst,
@@ -232,8 +259,9 @@ CrashRestart ==
 
 Next ==
     \/ DecompileRead \/ DecompilePut
-    \/ ApplyOpAPending \/ ApplyOpACommit
-    \/ ManualEditToB2 \/ ApplyOpB \/ RevertOpB \/ RevertOpA
+    \/ ApplyOpAPending \/ ApplySaveA \/ ApplyMarkA
+    \/ ManualEditToB2 \/ ApplyOpB \/ RevertOpB
+    \/ RevertIntentA \/ RevertSaveA \/ RevertMarkA
     \/ ReplaceProgramInstance \/ CrashRestart
 
 Spec == Init /\ [][Next]_vars
@@ -245,7 +273,7 @@ TypeOK ==
     /\ dbBytes \in ByteVals
     /\ dbInst \in 1..MaxInst
     /\ dbDirty \in BOOLEAN
-    /\ opAStatus \in {"none", "pending", "applied", "reverted"}
+    /\ opAStatus \in {"none", "pending", "applied", "reverting", "reverted"}
     /\ opBStatus \in {"none", "applied", "reverted"}
     /\ cacheSchemaV2 \in BOOLEAN
     /\ cacheEpoch \in 0..MaxEpoch
@@ -253,6 +281,7 @@ TypeOK ==
     /\ diskUntrusted \in BOOLEAN
     /\ memUntrusted \in BOOLEAN
     /\ lastReadStale \in BOOLEAN
+    /\ pc \in {"idle", "applyJ", "applyS", "revertJ", "revertS"}
 
 \* 1. Never serve stale cached pseudocode across saves, failures, or restarts
 NoStaleDecompileCacheRead ==
@@ -260,7 +289,7 @@ NoStaleDecompileCacheRead ==
 
 \* 2. Pending or applied Op A always remembers true pre-patch original bytes ("B0")
 OriginalBytesPreserved ==
-    (opAStatus \in {"pending", "applied", "reverted"}) => (opAOrig = "B0")
+    (opAStatus \in {"pending", "applied", "reverting", "reverted"}) => (opAOrig = "B0")
 
 \* 3. Op A is never reverted while overlapping Op B is still active (strict reverse order)
 NoOutOfOrderRevert ==
@@ -269,5 +298,18 @@ NoOutOfOrderRevert ==
 \* 4. Replacing ProgramDB instance never lets Op A revert overwrite the new instance's bytes
 NoCrossInstanceRevert ==
     (dbInst > 1 /\ opAInst = 1) => (dbBytes = "B2")
+
+\* 5. Any unresolved (pending/reverting) op on the current instance is always at orig or patched
+UnresolvedIsRecoverable ==
+    (opAStatus \in {"pending", "reverting"} /\ opAInst = dbInst)
+        => dbBytes \in {opAOrig, opAPatched}
+
+\* 6. A reverted op on the current instance has restored original bytes
+RevertedMeansRestored ==
+    (opAStatus = "reverted" /\ opAInst = dbInst) => dbBytes = "B0"
+
+\* 7. An applied op on the current instance is never silently already back at baseline
+AppliedIsNotAlreadyRestored ==
+    (opAStatus = "applied" /\ opAInst = dbInst) => dbBytes # "B0"
 
 =============================================================================

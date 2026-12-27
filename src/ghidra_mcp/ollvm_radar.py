@@ -682,6 +682,7 @@ def find_zero_write_bss_guards(
     min_reads: int = 5,
     include_zero_data: bool = True,
     max_sample_readers: int = 16,
+    arch: str = "arm64",
 ) -> BssGuardReport:
     """Detect zero-write ``.bss`` / zero-initialized globals used as BCF guards."""
     norm_ranges = extract_bss_ranges(memory_blocks, bss_ranges=bss_ranges, include_zero_data=include_zero_data)
@@ -718,7 +719,9 @@ def find_zero_write_bss_guards(
                 for b_start, b_end, _ in block_index
             )
         )
+        is_arm64 = str(arch or "arm64").strip().lower() in {"arm64", "aarch64"}
         raw_mut_spans: list[tuple[int, int]] = []
+        escapes: list[int] = []
         seen_mut_keys: set[int] = set()
         for start, end, _, _ in norm_ranges:
             lo_probe = max(0, start - 64) & ADDR_MASK
@@ -752,11 +755,14 @@ def find_zero_write_bss_guards(
                             max_write_w = eff_w
                     elif kind == KIND_DATA:
                         has_data_escape = True
+                if has_data_escape:
+                    escapes.append(w_addr)
                 if max_write_w > 0:
                     raw_mut_spans.append((w_addr, w_addr + max_write_w))
                 elif has_data_escape:
                     raw_mut_spans.append((w_addr, w_addr + 1))
 
+        escapes.sort()
         mut_starts, mut_ends = _coalesce_half_open_spans(raw_mut_spans)
 
         for start, end, block_name, verify_zero in norm_ranges:
@@ -770,7 +776,7 @@ def find_zero_write_bss_guards(
                 if e_end - e_start < min_reads:
                     continue
                 read_count, has_write, unknown_read_width, sample_readers, reader_funcs = 0, False, False, [], set()
-                all_readers_proved = mm is not None
+                all_readers_proved = mm is not None and is_arm64
                 max_decoded_rw = 0
                 heuristic_rw = 4
                 for pos in range(e_start, e_end):
@@ -832,10 +838,13 @@ def find_zero_write_bss_guards(
                     continue
                 if verify_zero and (mm is None or not _is_zero_span_in_mirror(target_addr, read_width, block_index, block_starts, mm)):
                     continue
+                esc_idx = bisect.bisect_right(escapes, target_addr) - 1
+                base_escaped = esc_idx >= 0 and escapes[esc_idx] >= start
+                proved = all_readers_proved and not base_escaped
                 cand_addr: int = (
                     _ProvedGuardInt(target_addr, read_width)
-                    if all_readers_proved
-                    else _UnverifiedGuardInt(target_addr)
+                    if proved
+                    else (target_addr if all_readers_proved else _UnverifiedGuardInt(target_addr))
                 )
                 sorted_funcs = tuple(sorted(reader_funcs))
                 for fn in sorted_funcs:
@@ -848,7 +857,7 @@ def find_zero_write_bss_guards(
                         0,
                         sorted_funcs,
                         tuple(sample_readers),
-                        proved_zero_write=all_readers_proved,
+                        proved_zero_write=proved,
                     )
                 )
 

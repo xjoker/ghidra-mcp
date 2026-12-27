@@ -183,7 +183,7 @@ def solve_gf256_linear_system(
 
 def falsify_blob(
     data: bytes, *, address: str, direct_xrefs: int = 0, nearby_xrefs: int = 0,
-    magic_refs: int = 0, init_writes: int = 0,
+    magic_refs: int = 0, init_writes: int = 0, unmeasured_channels: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Falsify whether a binary blob is statically reachable or a dead high-entropy blob."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -220,15 +220,20 @@ def falsify_blob(
         "entropy": round(entropy, 6), "normalized_entropy": round(norm_ent, 6),
         "chi_square": round(chi_sq, 6), "zero_ratio": round(zero_r, 6), "printable_ratio": round(print_r, 6),
     }
+    unmeasured = tuple(dict.fromkeys(str(c).strip() for c in unmeasured_channels if str(c).strip()))
     evidence = {
         "address": address, "size": size, "unique_bytes": unique_bytes,
         "max_possible_entropy": round(max_ent, 6), **metrics, **refs,
         "total_refs": total_refs, "high_entropy": is_high,
+        **({"unmeasured_channels": list(unmeasured)} if unmeasured else {}),
     }
     if total_refs > 0:
         channels = ", ".join(k for k, v in refs.items() if v > 0)
         verdict, stop_loss = FalsifyVerdict.REFERENCED, False
         rec = f"Blob at {address} ({size}B, H={entropy:.2f}) has {total_refs} static reference(s) via {channels}; continue static tracing from those reference sites."
+    elif is_high and unmeasured:
+        verdict, stop_loss = FalsifyVerdict.UNDERDETERMINED, False
+        rec = f"No references found for {address} ({size}B, H={entropy:.2f}), but these channels were not measured: {', '.join(unmeasured)}."
     elif is_high:
         verdict, stop_loss = FalsifyVerdict.STATIC_DEAD_BLOB, True
         rec = f"Stop static search for {address} ({size}B, H={entropy:.2f}/{max_ent:.2f}, chi2={chi_sq:.1f}): 0 direct xrefs, 0 nearby page/struct-base xrefs, 0 magic-table hits, and 0 init writes. Blob is statically unreachable (likely runtime-delivered payload/wasm or dead high-entropy data)."
@@ -243,7 +248,7 @@ def falsify_blob(
 
 def falsify_constant(
     value: str | int, *, raw_hits: int, split_imm_hits: int, hash_hits: int = 0,
-    search_scope: str = "executable+data",
+    search_scope: str = "executable+data", incomplete_reasons: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Falsify whether a constant/opcode exists statically or is runtime-only."""
     if isinstance(value, bool):
@@ -266,14 +271,19 @@ def falsify_constant(
     )}
     total_hits = sum(counts.values())
     hit_sources = [lbl for lbl, key in (("raw", "raw_hits"), ("split_imm", "split_imm_hits"), ("hash", "hash_hits")) if counts[key] > 0]
+    incomplete = tuple(dict.fromkeys(str(r).strip() for r in incomplete_reasons if str(r).strip()))
     evidence = {
         "value": value_display, "numeric_value": numeric_value, "search_scope": search_scope,
         **counts, "total_hits": total_hits, "hit_sources": hit_sources,
         "checked_encodings": list(_CHECKED_CONSTANT_ENCODINGS),
+        **({"incomplete_reasons": list(incomplete)} if incomplete else {}),
     }
     if total_hits > 0:
         verdict, stop_loss = FalsifyVerdict.RESOLVED, False
         rec = f"Constant {value_display} resolved statically with {total_hits} hit(s) in {search_scope} via {', '.join(hit_sources)}."
+    elif incomplete:
+        verdict, stop_loss = FalsifyVerdict.UNDERDETERMINED, False
+        rec = f"0 hits for {value_display} in {search_scope}, but the scan was incomplete: {', '.join(incomplete)}."
     else:
         verdict, stop_loss = FalsifyVerdict.RUNTIME_ONLY, True
         rec = f"Stop static search for {value_display}: 0 hits in {search_scope} across {', '.join(_CHECKED_CONSTANT_ENCODINGS)}. Constant/opcode is synthesized dynamically or supplied externally at runtime."

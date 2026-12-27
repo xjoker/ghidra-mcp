@@ -230,14 +230,40 @@ def build_start_needles(target: int) -> list[tuple[bytes, int, int, int, int]]:
 def _is_control_flow(word: int) -> bool:
     return (
         (word & 0x7C000000) == 0x14000000  # B / BL
-        or (word & 0xFF000010) == 0x54000000  # B.cond
+        or (word & 0xFF000000) == 0x54000000  # B.cond / BC.cond
         or (word & 0x7E000000) in (0x34000000, 0x36000000)  # CBZ/CBNZ, TBZ/TBNZ
         or (word & 0xFE000000) == 0xD6000000  # BR / BLR / RET / ERET / DRPS
         or (word & 0xFF000000) == 0xD4000000  # SVC / HVC / SMC / BRK / HLT
     )
 
 
+def extra_gpr_writes(word: int) -> set[int]:
+    """GPR writes missed by the compact decoder; may over-approximate."""
+    rt, rn, rs, out = word & 0x1F, (word >> 5) & 0x1F, (word >> 16) & 0x1F, set()
+    if (word & 0x3F200C00) == 0x38200000:  # LSE atomic
+        out.add(rt)
+    if (word & 0x3F200C00) == 0x19000000 and (word >> 22) & 3:  # LDAPUR*
+        out.add(rt)
+    if (word & 0x3F000000) == 0x08000000:  # exclusive / CAS
+        out |= {rt, (word >> 10) & 0x1F, rs}
+        if (word >> 21) & 1:  # CASP pair
+            out |= {(rt + 1) & 0x1F, (rs + 1) & 0x1F}
+    if (word & 0x3B200400) == 0x38000400:  # pre/post index
+        out.add(rn)
+    if (word & 0x3A000000) == 0x28000000 and (word >> 23) & 1:  # pair writeback
+        out.add(rn)
+    if (word & 0xBE800000) == 0x0C800000:  # LD1/ST1 post index
+        out.add(rn)
+    if (word & 0x7F20FC00) == 0x1E200000 or (word & 0x7F200000) == 0x1E000000:  # FP to GPR
+        out.add(rt)
+    if (word & 0xBFE0FC00) in (0x0E003C00, 0x0E002C00) or (word & 0xFFF00000) == 0xD5300000:
+        out.add(rt)  # UMOV/SMOV, MRS
+    return out
+
+
 def _overwrites_gpr(word: int, rd: int) -> bool:
+    if rd in extra_gpr_writes(word):
+        return True
     if (word & 0x1C000000) == 0x10000000 or (word & 0x0E000000) == 0x0A000000:
         return (word & 0x1F) == rd
     if (word & 0x0A000000) != 0x08000000 or ((word >> 26) & 1):
@@ -270,6 +296,7 @@ def _trace_from_move_wide(
     cur_sf, written_lanes, end_addr = sf, 1 << hw, start_addr
     seq_insns = [format_move_wide_insn("movn" if is_movn else "movz", sf, rd, imm16, hw)]
     cmn_match: tuple[int, list[str]] | None = None
+    used_match: tuple[int, list[str]] | None = None
     has_cmn = bool(cmn_targets_32 or cmn_targets_64)
 
     for step in range(1, window + 1):
@@ -300,10 +327,15 @@ def _trace_from_move_wide(
                 p = "x" if csf else "w"
                 cmn_match = (start_addr + step * 4, [*seq_insns, f"cmn {p}{rn}, {p}{rm}"])
                 break
+        if used_match is None and val in direct_targets and (
+            rd in ((nw >> 5) & 0x1F, (nw >> 16) & 0x1F)
+            or ((nw & 0x1F) == rd and not _overwrites_gpr(nw, rd))
+        ):
+            used_match = (end_addr, list(seq_insns))
         if _overwrites_gpr(nw, rd):
             break
 
-    hit_end, hit_insns = (end_addr, seq_insns) if val in direct_targets else (cmn_match or (None, None))
+    hit_end, hit_insns = (end_addr, seq_insns) if val in direct_targets else (cmn_match or used_match or (None, None))
     if hit_end is not None and hit_insns is not None:
         raw_hits[start_addr] = Arm64ImmMatch(
             _format_hex_address(start_addr, address_template),
@@ -625,7 +657,7 @@ def _match_short_pc_ref(word: int, pc: int, target_addr: int, target_aligned4: b
     if (word & _LDR_LITERAL_MASK) == _LDR_LITERAL_BASE and not (((word >> 26) & 1) == 1 and ((word >> 30) & 3) == 3):
         if pc + (_sext((word >> 5) & 0x7FFFF, 19) << 2) == target_addr:
             return "DATA"
-    if ((word & 0xFF000010) == 0x54000000 or (word & 0x7E000000) == 0x34000000) and pc + (_sext((word >> 5) & 0x7FFFF, 19) << 2) == target_addr:
+    if ((word & 0xFF000000) == 0x54000000 or (word & 0x7E000000) == 0x34000000) and pc + (_sext((word >> 5) & 0x7FFFF, 19) << 2) == target_addr:
         return "CONDITIONAL_JUMP"
     if (word & 0x7E000000) == 0x36000000 and pc + (_sext((word >> 5) & 0x3FFF, 14) << 2) == target_addr:
         return "CONDITIONAL_JUMP"

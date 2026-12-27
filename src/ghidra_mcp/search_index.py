@@ -154,11 +154,11 @@ def _get_ro_connection(db_path: Path) -> sqlite3.Connection:
         conns = _THREAD_LOCAL.conns = OrderedDict()
     with _CONN_GENERATION_LOCK:
         global_gen, path_gen = _GLOBAL_CONN_GENERATION, _CONN_GENERATIONS.get(path_str, 0)
-        stale = [k for k, (meta, _) in conns.items() if meta[3] != global_gen or meta[4] != _CONN_GENERATIONS.get(k, 0)]
+        stale = [k for k, (meta, _) in conns.items() if meta[-2] != global_gen or meta[-1] != _CONN_GENERATIONS.get(k, 0)]
     for k in stale:
         if popped := conns.pop(k, None):
             _close_conn_quietly(popped[1])
-    cache_key = (path_str, stat.st_ino, stat.st_mtime_ns, global_gen, path_gen)
+    cache_key = (path_str, stat.st_dev, stat.st_ino, stat.st_mtime_ns, global_gen, path_gen)
     if (cached := conns.get(path_str)) is not None:
         if cached[0] == cache_key:
             conns.move_to_end(path_str)
@@ -274,7 +274,7 @@ _DOMAIN_SPECS: dict[IndexDomain, _DomainSpec] = {
         ("CREATE INDEX idx_functions_entry ON functions(entry_point)", "CREATE INDEX idx_functions_auto_hex_name ON functions(name) WHERE is_auto_hex = 1"),
         "name", "INSERT INTO functions_fts(rowid, name) SELECT id, name FROM functions WHERE is_auto_hex = 0", "function_count",
         ("entry_point", "name", "external", "thunk", "signature"),
-        lambda r: {"name": r[1], "entry_point": r[0], "signature": r[4], "external": bool(r[2]), "thunk": bool(r[3])}, False,
+        lambda r: {"name": r[1], "entry_point": r[0], "signature": r[4], "external": bool(r[2]), "thunk": bool(r[3])}, True,
     ),
     "symbols": _DomainSpec(
         "symbols", "exportSymbols",
@@ -364,6 +364,11 @@ def _run_domain_build_tx(
         conn.set_progress_handler(None, 0)
         if exclusive:
             _finalize_exclusive_wal(conn)
+        else:
+            with suppress(sqlite3.Error):
+                conn.execute("PRAGMA journal_size_limit=67108864")
+                conn.execute("PRAGMA busy_timeout=0")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         return count
     except (sqlite3.OperationalError, IndexBuildCancelled) as exc:
         conn.set_progress_handler(None, 0)
@@ -375,6 +380,13 @@ def _run_domain_build_tx(
     finally:
         conn.close()
 
+def _remove_sqlite_sidecars(db_path: Path, *, include_main: bool = False) -> None:
+    suffixes = ("-wal", "-shm", "") if include_main else ("-wal", "-shm")
+    for sfx in suffixes:
+        with suppress(OSError):
+            Path(f"{db_path}{sfx}").unlink(missing_ok=True)
+
+
 def _atomic_build(db_path: Path, build_fn: Callable[[Path], Any], *, check_before_publish: Callable[[], bool] | None = None) -> Any:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = db_path.with_name(f"{db_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
@@ -382,13 +394,16 @@ def _atomic_build(db_path: Path, build_fn: Callable[[Path], Any], *, check_befor
         result = build_fn(tmp_path)
         if check_before_publish is not None and not check_before_publish():
             raise IndexBuildCancelled("search index build aborted before publish: program mutated concurrently")
+        _remove_sqlite_sidecars(db_path, include_main=False)
         os.replace(tmp_path, db_path)
         invalidate_index(db_path)
         return result
     finally:
-        if tmp_path.exists():
-            with suppress(OSError):
-                tmp_path.unlink()
+        for sfx in ("-wal", "-shm", ""):
+            cand = Path(f"{tmp_path}{sfx}")
+            if cand.exists():
+                with suppress(OSError):
+                    cand.unlink()
 
 def build_domain_from_tsv(
     db_path: Path, *, domain: IndexDomain, tsv_path: Path, expected_fn_count: int | None = None,
@@ -404,7 +419,13 @@ def build_domain_from_tsv(
     if not db_path.is_file():
         return int(_atomic_build(db_path, lambda tmp: _run_domain_build_tx(tmp, exclusive=True, **kw), check_before_publish=generation_check))
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    count = _run_domain_build_tx(db_path, exclusive=False, **kw)
+    try:
+        count = _run_domain_build_tx(db_path, exclusive=False, **kw)
+    except sqlite3.DatabaseError:
+        _LOGGER.warning("搜索索引数据库损坏，删除后重建：%s", db_path, exc_info=True)
+        invalidate_index(db_path)
+        _remove_sqlite_sidecars(db_path, include_main=True)
+        return int(_atomic_build(db_path, lambda tmp: _run_domain_build_tx(tmp, exclusive=True, **kw), check_before_publish=generation_check))
     invalidate_index(db_path)
     return count
 
@@ -576,8 +597,10 @@ def _adjust_function_count(conn: sqlite3.Connection, delta: int) -> None:
             conn.execute("INSERT OR REPLACE INTO _meta(key, value) VALUES ('function_count', ?)", (str(max(0, int(row[0]) + delta)),))
 
 def _run_incremental_update(db_path: Path, label: str, *, require_functions_only: bool, apply_fn: Callable[[sqlite3.Connection, bool, bool], None]) -> bool:
-    if (meta := _read_meta(db_path)) is None:
+    if not db_path.is_file():
         return True
+    if (meta := _read_meta(db_path)) is None:
+        return False
     if meta.get("schema_version") != _SCHEMA_VERSION:
         return False
     built_all = meta.get("built") == "1"
@@ -596,13 +619,22 @@ def _run_incremental_update(db_path: Path, label: str, *, require_functions_only
     finally:
         conn.close()
 
-def update_function_name(db_path: Path, entry_point: str, new_name: str) -> bool:
+def update_function_name(db_path: Path, entry_point: str, new_name: str, *, signature: str | None = None) -> bool:
     new_auto = int(is_auto_hex_name(new_name))
     def _apply(conn: sqlite3.Connection, has_fn: bool, has_sym: bool) -> None:
         old_names = _rename_fts_rows(conn, "functions", conn.execute("SELECT id, name, is_auto_hex FROM functions WHERE entry_point = ?", (entry_point,)).fetchall(), new_name, new_auto) if has_fn else set()
+        if has_fn and signature is not None:
+            conn.execute("UPDATE functions SET signature = ? WHERE entry_point = ?", (signature, entry_point))
         if has_sym:
             _rename_fts_rows(conn, "symbols", conn.execute("SELECT id, name, is_auto_hex FROM symbols WHERE address = ? AND type = 'Function'", (entry_point,)).fetchall(), new_name, new_auto, allowed_old_names=old_names)
     return _run_incremental_update(db_path, "更新函数名", require_functions_only=False, apply_fn=_apply)
+def update_function_signature(db_path: Path, entry_point: str, signature: str) -> bool:
+    return _run_incremental_update(
+        db_path,
+        "更新函数签名",
+        require_functions_only=True,
+        apply_fn=lambda c, _f, _s: c.execute("UPDATE functions SET signature = ? WHERE entry_point = ?", (signature, entry_point)),
+    )
 def update_symbol_name(db_path: Path, address: str, old_name: str, new_name: str) -> bool:
     new_auto = int(is_auto_hex_name(new_name))
     def _apply(conn: sqlite3.Connection, has_fn: bool, has_sym: bool) -> None:

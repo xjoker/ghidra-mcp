@@ -509,41 +509,50 @@ def _purge_stale_or_untrusted_db(db_path: Path, incoming_gen: int | None) -> Non
         conn = _get_connection(db_path, create=True)
         if conn is None:
             return
-        schema_ver, last_gen, epoch, invalidated = _read_full_meta_state(conn)
-        min_epoch = _get_min_trusted_epoch(canon_key)
-        trusted = _is_trusted_meta(schema_ver, last_gen, epoch, min_trusted_epoch=min_epoch)
-        needs_purge = (
-            (not trusted)
-            or bool(invalidated)
-            or (incoming_gen is None)
-            or (last_gen is not None and incoming_gen < last_gen)
-        )
-        if not needs_purge:
-            return
-        new_epoch = max(1, epoch + 1, min_epoch)
-        if schema_ver != _CACHE_SCHEMA_VERSION or not _entries_has_epoch_column(conn):
-            conn.execute("DROP TABLE IF EXISTS entries")
-            conn.execute(_ENTRIES_SCHEMA_SQL)
-        else:
-            conn.execute("DELETE FROM entries")
-        conn.execute(_META_SCHEMA_SQL)
-        if incoming_gen is not None and trusted:
-            meta_rows: tuple[tuple[str, int], ...] = (
-                ("schema_version", _CACHE_SCHEMA_VERSION),
-                ("epoch", new_epoch),
-                ("last_generation", incoming_gen),
-                ("invalidated", 0),
+        try:
+            schema_ver, last_gen, epoch, invalidated = _read_full_meta_state(conn)
+            min_epoch = _get_min_trusted_epoch(canon_key)
+            trusted = _is_trusted_meta(schema_ver, last_gen, epoch, min_trusted_epoch=min_epoch)
+            needs_purge = (
+                (not trusted)
+                or bool(invalidated)
+                or (incoming_gen is None)
+                or (last_gen is not None and incoming_gen < last_gen)
             )
-        else:
-            conn.execute("DELETE FROM meta WHERE key = 'last_generation'")
-            meta_rows = (
-                ("schema_version", _CACHE_SCHEMA_VERSION),
-                ("epoch", new_epoch),
-                ("invalidated", 1),
-            )
-        conn.executemany("INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)", meta_rows)
-        conn.commit()
-        _observe_trusted_epoch(canon_key, new_epoch)
+            if not needs_purge:
+                return
+            new_epoch = max(1, epoch + 1, min_epoch)
+            if schema_ver != _CACHE_SCHEMA_VERSION or not _entries_has_epoch_column(conn):
+                conn.execute("DROP TABLE IF EXISTS entries")
+                conn.execute(_ENTRIES_SCHEMA_SQL)
+            else:
+                conn.execute("DELETE FROM entries")
+            conn.execute(_META_SCHEMA_SQL)
+            if incoming_gen is not None and trusted:
+                meta_rows: tuple[tuple[str, int], ...] = (
+                    ("schema_version", _CACHE_SCHEMA_VERSION),
+                    ("epoch", new_epoch),
+                    ("last_generation", incoming_gen),
+                    ("invalidated", 0),
+                )
+            else:
+                conn.execute("DELETE FROM meta WHERE key = 'last_generation'")
+                meta_rows = (
+                    ("schema_version", _CACHE_SCHEMA_VERSION),
+                    ("epoch", new_epoch),
+                    ("invalidated", 1),
+                )
+            conn.executemany("INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)", meta_rows)
+            conn.commit()
+            _observe_trusted_epoch(canon_key, new_epoch)
+        except Exception:
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except Exception:
+                pass
+            _evict_thread_connection(db_path)
+            raise
 
 
 def get_cached_decompile(
@@ -686,18 +695,26 @@ def put_cached_decompile(
                     write_epoch,
                 ),
             )
-            conn.executemany(
-                "INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)",
-                (
-                    ("schema_version", _CACHE_SCHEMA_VERSION),
-                    ("epoch", write_epoch),
-                    ("last_generation", req_gen),
-                    ("invalidated", 0),
-                ),
-            )
+            if not (trusted and not invalidated and last_gen == req_gen and meta_epoch == write_epoch):
+                conn.executemany(
+                    "INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)",
+                    (
+                        ("schema_version", _CACHE_SCHEMA_VERSION),
+                        ("epoch", write_epoch),
+                        ("last_generation", req_gen),
+                        ("invalidated", 0),
+                    ),
+                )
             conn.commit()
         if _remove_untrusted_marker(db_path):
             _clear_untrusted(canon_key, write_epoch)
         _touch_disk_budget(db_path, disk_budget)
     except Exception:
+        try:
+            conn_ref = locals().get("conn")
+            if conn_ref is not None and conn_ref.in_transaction:
+                conn_ref.rollback()
+        except Exception:
+            pass
+        _evict_thread_connection(db_path)
         _LOGGER.debug("写入磁盘反编译缓存失败 (%s)", db_path, exc_info=True)

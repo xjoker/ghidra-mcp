@@ -67,11 +67,12 @@ def _read_pointer(memory: Any, address: Any, ptr_size: int, big_endian: bool) ->
     if memory is None or address is None or _call(memory, "contains", address, default=True) is False:
         return None
     if callable(getattr(memory, "getBytes", None)):
-        buf = bytearray(ptr_size)
+        from .memory_cache import read_memory_bytes_java_safe
+
         try:
-            rc = memory.getBytes(address, buf)
-            if rc is None or int(rc) == ptr_size:
-                return int(struct.unpack((">" if big_endian else "<") + ("Q" if ptr_size == 8 else "I"), bytes(buf))[0])
+            raw = read_memory_bytes_java_safe(memory, address, ptr_size)
+            if raw is not None and len(raw) == ptr_size:
+                return int(struct.unpack((">" if big_endian else "<") + ("Q" if ptr_size == 8 else "I"), raw)[0])
         except Exception:
             pass
     val = _call(memory, "getLong" if ptr_size == 8 else "getInt", address)

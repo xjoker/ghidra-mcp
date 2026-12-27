@@ -326,8 +326,18 @@ def _is_xref_cache_building(workspace: Any, program_id: str) -> bool:
         return True
     if (xpath := _resolve_xref_cache_path(workspace, program_id)) is not None:
         try:
-            if not xpath.exists() and xpath.parent.is_dir() and any(xpath.parent.glob(f"{xpath.name}.tmp.*")):
-                return True
+            if not xpath.exists() and xpath.parent.is_dir():
+                from ..cache_policy import _parse_tmp_pid, is_pid_alive
+
+                for candidate in xpath.parent.glob(f"{xpath.name}.tmp.*"):
+                    pid = _parse_tmp_pid(candidate.name)
+                    if pid is not None and not is_pid_alive(pid):
+                        try:
+                            candidate.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        continue
+                    return True
         except OSError:
             pass
     return False

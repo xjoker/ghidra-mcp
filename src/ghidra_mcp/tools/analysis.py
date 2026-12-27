@@ -583,6 +583,12 @@ def _is_confirmed_uncreated_entry(
     return False
 
 
+class _IbrScanTruncated(Exception):
+    def __init__(self, found: tuple[str, ...]) -> None:
+        super().__init__("indirect branch scan truncated")
+        self.found = found
+
+
 def _find_unresolved_indirect_jumps(
     program: Any,
     function: Any,
@@ -2311,9 +2317,31 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         extra_warnings: dict[str, Any] = {}
         rendered_text = text
         ibr_scan_trunc: list[bool] = []
-        unresolved_jumps = _find_unresolved_indirect_jumps(
-            program, function, deadline=deadline, truncated_out=ibr_scan_trunc
-        )
+
+        def _scan_ibr() -> tuple[str, ...]:
+            flags: list[bool] = []
+            found = tuple(
+                _find_unresolved_indirect_jumps(
+                    program, function, deadline=deadline, truncated_out=flags
+                )
+            )
+            if flags:
+                raise _IbrScanTruncated(found)
+            return found
+
+        loader = getattr(workspace, "cached_artifact", None)
+        mod_num = _safe_call(program, "getModificationNumber")
+        mod_suffix = f":mod{int(mod_num)}" if isinstance(mod_num, int) and not isinstance(mod_num, bool) else ""
+        try:
+            if callable(loader) and not force:
+                unresolved_jumps = list(
+                    loader(program_id, f"decompile:{identity['entry_point']}:ibr:gen{gen}{mod_suffix}", _scan_ibr)
+                )
+            else:
+                unresolved_jumps = list(_scan_ibr())
+        except _IbrScanTruncated as exc:
+            unresolved_jumps = list(exc.found)
+            ibr_scan_trunc.append(True)
         warn_codes: list[str] = []
         if unresolved_jumps:
             warn_codes.append("unresolved_indirect_branch_in_function")

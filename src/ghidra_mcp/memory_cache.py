@@ -165,6 +165,44 @@ def compile_hex_pattern(hex_pattern: str) -> BytePattern:
     return BytePattern(len(tokens), None, anchor, best_start, checks, mask_checks)
 
 
+_EXACT_FIND_CHUNK_BYTES = 2 * 1024 * 1024
+
+
+def read_memory_bytes_java_safe(memory: Any, address: Any, length: int) -> bytes | None:
+    """Read ``length`` bytes from Ghidra ``Memory.getBytes(addr, buf)``, using ``JArray(JByte)`` for JPype objects."""
+    if memory is None or address is None or length < 0:
+        return None
+    if length == 0:
+        return b""
+    get_bytes = getattr(memory, "getBytes", None)
+    if not callable(get_bytes):
+        return None
+    jpype_mod = sys.modules.get("jpype")
+    use_jarray = False
+    if jpype_mod is not None:
+        try:
+            use_jarray = bool(jpype_mod.isJVMStarted() and isinstance(memory, jpype_mod.JObject))
+        except Exception:
+            use_jarray = False
+    if use_jarray:
+        jbuf = jpype_mod.JArray(jpype_mod.JByte)(length)  # type: ignore[union-attr]
+        rc = get_bytes(address, jbuf)
+        if rc is not None and int(rc) != length:
+            return None
+        try:
+            return memoryview(jbuf).tobytes()
+        except TypeError:
+            return bytes(int(b) & 0xFF for b in jbuf)
+    buf = bytearray(length)
+    rc = get_bytes(address, buf)
+    if isinstance(rc, (bytes, bytearray, memoryview)):
+        raw = bytes(rc)
+        return raw if len(raw) == length else None
+    if rc is not None and int(rc) != length:
+        return None
+    return bytes(buf)
+
+
 def _iter_exact_matches(
     buf: bytes | mmap.mmap,
     needle: bytes,
@@ -174,20 +212,34 @@ def _iter_exact_matches(
     cancel_event: threading.Event | None = None,
     deadline: float | None = None,
 ) -> Iterator[int]:
+    nlen = len(needle)
+    if nlen == 0 or end - start < nlen:
+        return
     cur = start
-    checks = 0
+    chunk_step = max(_EXACT_FIND_CHUNK_BYTES, nlen)
+    overlap = nlen - 1
     while cur < end:
-        if (checks & 0x3F) == 0 and (
-            (cancel_event is not None and cancel_event.is_set())
-            or (deadline is not None and monotonic() >= deadline)
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            deadline is not None and monotonic() >= deadline
         ):
             return
-        checks += 1
-        pos = buf.find(needle, cur, end)
-        if pos < 0:
+        win_end = min(end, cur + chunk_step)
+        pos = buf.find(needle, cur, win_end)
+        while pos >= 0:
+            yield pos
+            cur = pos + 1
+            if cur >= end:
+                return
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                deadline is not None and monotonic() >= deadline
+            ):
+                return
+            if cur > win_end - nlen:
+                break
+            pos = buf.find(needle, cur, win_end)
+        if win_end >= end:
             return
-        yield pos
-        cur = pos + 1
+        cur = max(cur, win_end - overlap)
 
 
 def iter_byte_pattern_matches(
@@ -323,7 +375,12 @@ class MemoryMirror:
     def __init__(self, bin_path: Path, meta_path: Path, blocks: tuple[MappedBlockMeta, ...], total_bytes: int) -> None:
         self.bin_path, self.meta_path, self.blocks, self.total_bytes = bin_path, meta_path, blocks, total_bytes
         self._lock, self._file = threading.Lock(), bin_path.open("rb")
-        self._mmap: mmap.mmap | None = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ) if total_bytes > 0 else None
+        try:
+            self._mmap: mmap.mmap | None = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ) if total_bytes > 0 else None
+        except BaseException:
+            with suppress(Exception):
+                self._file.close()
+            raise
         self._closed, self._closing, self._active_readers = False, False, 0
     @property
     def mapping(self) -> mmap.mmap | None:
@@ -367,6 +424,25 @@ class MemoryMirror:
 def _meta_path_for(bin_path: Path) -> Path:
     return Path(str(bin_path).removesuffix(".mcp_mem.bin") + ".mcp_mem.meta.json")
 
+
+def _dirty_marker_path_for(bin_path: Path) -> Path:
+    return Path(f"{bin_path}.dirty")
+
+
+def mark_memory_mirror_dirty(bin_path: Path) -> None:
+    marker = _dirty_marker_path_for(bin_path)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    with marker.open("wb") as fh:
+        fh.write(b"1")
+        fh.flush()
+        with suppress(OSError):
+            os.fsync(fh.fileno())
+
+
+def clear_memory_mirror_dirty(bin_path: Path) -> None:
+    with suppress(OSError):
+        _dirty_marker_path_for(bin_path).unlink(missing_ok=True)
+
 def _parse_address_with_space(text: str) -> tuple[str, int] | None:
     if not (cleaned := text.strip()):
         return None
@@ -406,7 +482,7 @@ def _format_hex_address(value: int, template: str) -> str:
 
 def _load_meta_blocks(bin_path: Path, expected_blocks: list[tuple[str, int]] | None = None, expected_spaces: list[str] | None = None) -> tuple[tuple[MappedBlockMeta, ...], int] | None:
     meta_path = _meta_path_for(bin_path)
-    if not bin_path.is_file() or not meta_path.is_file():
+    if _dirty_marker_path_for(bin_path).exists() or not bin_path.is_file() or not meta_path.is_file():
         return None
     try:
         payload = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -428,7 +504,15 @@ def _load_meta_blocks(bin_path: Path, expected_blocks: list[tuple[str, int]] | N
     except Exception:
         return None
 
-def build_or_open_memory_mirror(bin_path: Path, api: Any, blocks: list[Any], unsigned_bytes_fn: Any, *, disk_budget: Any | None = None) -> MemoryMirror:
+def build_or_open_memory_mirror(
+    bin_path: Path,
+    api: Any,
+    blocks: list[Any],
+    unsigned_bytes_fn: Any,
+    *,
+    disk_budget: Any | None = None,
+    protected_paths: Any | None = None,
+) -> MemoryMirror:
     expected = [(str(b.getStart()), int(b.getSize())) for b in blocks]
     expected_spaces = [_extract_space_name(b.getStart(), st) for b, (st, _) in zip(blocks, expected, strict=True)]
     meta_path = _meta_path_for(bin_path)
@@ -465,9 +549,11 @@ def build_or_open_memory_mirror(bin_path: Path, api: Any, blocks: list[Any], uns
             with suppress(OSError):
                 meta_path.unlink(missing_ok=True)
             raise
+        clear_memory_mirror_dirty(bin_path)
         if disk_budget is not None:
             disk_budget.touch(bin_path)
-            disk_budget.enforce(protected=(bin_path,))
+            extra = protected_paths() if callable(protected_paths) else (protected_paths or ())
+            disk_budget.enforce(protected=(bin_path, *extra))
         _LOGGER.info("构建持久化 mmap 内存镜像完成：%s (%.1f MB, %.2fs)", bin_path.name, file_offset / (1024 * 1024), monotonic() - t0)
         return MemoryMirror(bin_path, meta_path, tuple(parsed_blocks), file_offset)
     finally:
@@ -495,7 +581,7 @@ def patch_memory_mirror(bin_path: Path, block_start_text: str, offset_in_block: 
     return False
 
 def remove_memory_mirror_files(bin_path: Path) -> None:
-    for candidate in (bin_path, _meta_path_for(bin_path)):
+    for candidate in (bin_path, _meta_path_for(bin_path), _dirty_marker_path_for(bin_path)):
         with suppress(OSError):
             candidate.unlink(missing_ok=True)
 
@@ -556,22 +642,30 @@ def search_bytes_in_mirror(
             start_space, start_val = parsed_start
         parsed_blocks: list[tuple[int, int, MappedBlockMeta]] = []
         for blk in mirror.blocks:
-            if start_space and _effective_space(blk) != start_space:
-                continue
             if (s_val := _parse_hex_address(blk.start_text)) is None:
                 return None
             parsed_blocks.append((s_val, s_val + blk.size - 1, blk))
         results, scanned, total_bytes = [], 0, mirror.total_bytes
         def _res(sc: int, trunc: bool, reason: str | None, nxt: str | None) -> dict[str, object]:
             return {"matches": results, "bytes_scanned": sc, "truncated": trunc, "truncated_reason": reason, "scan_limit_bytes": scan_limit, "total_bytes": total_bytes, "next_address": nxt}
-        for idx, (blk_start, blk_end, meta) in enumerate(parsed_blocks):
-            size = meta.size
-            if start_val is not None:
-                if start_val > blk_end:
+        start_idx, first_offset = 0, 0
+        if start_address is not None:
+            assert start_val is not None
+            matched_idx: int | None = None
+            for idx, (blk_start, blk_end, meta) in enumerate(parsed_blocks):
+                if start_space and _effective_space(meta) != start_space:
                     continue
-                offset = max(0, start_val - blk_start)
-            else:
-                offset = 0
+                if start_val <= blk_end:
+                    matched_idx = idx
+                    first_offset = max(0, start_val - blk_start)
+                    break
+            if matched_idx is None:
+                return _res(0, False, None, None)
+            start_idx = matched_idx
+        for idx in range(start_idx, len(parsed_blocks)):
+            blk_start, blk_end, meta = parsed_blocks[idx]
+            size = meta.size
+            offset = first_offset if idx == start_idx else 0
             if (cancel_event is not None and cancel_event.is_set()) or (
                 deadline is not None and monotonic() >= deadline
             ):

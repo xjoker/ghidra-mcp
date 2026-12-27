@@ -601,8 +601,9 @@ class GhidraEmulatorBackend:
         if self._mirror is not None and (hit := self._mirror.read_bytes(f"0x{address:x}", length)) is not None and len(hit[1]) == length:
             return hit[1]
         try:
-            buf = bytearray(length)
-            return bytes(buf) if int(self._program.getMemory().getBytes(self._to_addr(address), buf)) == length else None
+            from .memory_cache import read_memory_bytes_java_safe
+
+            return read_memory_bytes_java_safe(self._program.getMemory(), self._to_addr(address), length)
         except Exception:
             return None
 

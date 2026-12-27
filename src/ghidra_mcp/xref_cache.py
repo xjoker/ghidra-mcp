@@ -15,6 +15,13 @@ import threading
 
 _LOGGER = logging.getLogger(__name__)
 MAGIC, VERSION, HEADER_SIZE, ADDR_MASK = b"GMCPXRF1", 1, 128, 0x00FFFFFFFFFFFFFF
+_SIGN_BIT_55, _SIGN_EXTEND_56 = 1 << 55, 0xFF00000000000000
+
+
+def _unpack_addr56(raw: int) -> int:
+    """Restore canonical 64-bit kernel addresses (bit 55 set) from 56-bit packed storage."""
+    v = raw & ADDR_MASK
+    return (v | _SIGN_EXTEND_56) if (v & _SIGN_BIT_55) else v
 HEADER_STRUCT = struct.Struct("<8sIIQQQQQQQQQ")
 FLAG_AARCH64_COMPLETE, FLAG_HAS_INDIRECT_SLOTS = 1 << 0, 1 << 1
 KIND_DATA, KIND_READ, KIND_WRITE, KIND_CALL = 1, 2, 3, 4
@@ -183,8 +190,11 @@ class XrefCache:
         start, end = int(rowptr[idx]), int(rowptr[idx + 1])
         if limit is not None:
             end = min(end, start + limit)
+        key_unpacked = _unpack_addr56(key)
         return [
-            XrefEdge(p & ADDR_MASK, key, (p >> 56) & 0xFF) if incoming else XrefEdge(key, p & ADDR_MASK, (p >> 56) & 0xFF)
+            XrefEdge(_unpack_addr56(p), key_unpacked, (p >> 56) & 0xFF)
+            if incoming
+            else XrefEdge(key_unpacked, _unpack_addr56(p), (p >> 56) & 0xFF)
             for p in (int(edges[pos]) for pos in range(start, end))
         ]
 

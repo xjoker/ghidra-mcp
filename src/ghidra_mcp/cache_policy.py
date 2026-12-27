@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import sys
 import threading
+import time
 from time import monotonic
 from typing import Any
 
@@ -104,6 +105,7 @@ class GlobalDecompilerPool:
         self._lifecycle_lock = threading.Lock()
         self._stop_event: threading.Event = threading.Event()
         self._reaper: threading.Thread | None = None
+        self._reap_hooks: list[Any] = []
     def start_reaper(self, *, interval_seconds: float = 30.0) -> None:
         eff_interval = max(0.005, float(interval_seconds))
         with self._lifecycle_lock:
@@ -127,6 +129,9 @@ class GlobalDecompilerPool:
                         if local_stop.is_set():
                             break
                         self.reap_expired()
+                        for hook in tuple(self._reap_hooks):
+                            with suppress(Exception):
+                                hook()
                         if local_stop.is_set():
                             break
                 finally:
@@ -323,6 +328,7 @@ class BoundedArtifactCache:
     def put(self, key: tuple[str, str], value: Any, *, size_bytes: int | None = None, now: float | None = None) -> bool:
         ts, size = (monotonic() if now is None else now), (estimate_bytes(value) if size_bytes is None else max(0, int(size_bytes)))
         if size > self._max_bytes:
+            self.pop_key(key)
             return False
         with self._lock:
             self._evict_expired_locked(ts)
@@ -333,6 +339,11 @@ class BoundedArtifactCache:
             self._entries[key] = _ArtifactEntry(value, size, ts)
             self._used_bytes += size
         return True
+    def reap_expired(self, *, now: float | None = None) -> int:
+        with self._lock:
+            before = self._evictions
+            self._evict_expired_locked(monotonic() if now is None else now)
+            return self._evictions - before
     def __contains__(self, key: object) -> bool:
         with self._lock:
             return key in self._entries
@@ -349,6 +360,55 @@ class BoundedArtifactCache:
         with self._lock:
             return {"entries": len(self._entries), "used_mb": round(self._used_bytes / (1024 * 1024), 2), "max_mb": round(self._max_bytes / (1024 * 1024), 2), "hits": self._hits, "misses": self._misses, "evictions": self._evictions}
 
+def _parse_tmp_pid(name: str) -> int | None:
+    marker = ".tmp."
+    idx = name.rfind(marker)
+    if idx < 0:
+        return None
+    parts = name[idx + len(marker) :].split(".")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return None
+    try:
+        pid = int(parts[0])
+        return pid if pid > 0 else None
+    except ValueError:
+        return None
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_dead_pid_temp_files(root_dir: Path | None, *, patterns: Iterable[str] | None = None) -> int:
+    """Remove orphaned ``*.tmp.<pid>.<tid>`` cache temp files whose owner PID is no longer alive."""
+    if root_dir is None or not root_dir.is_dir():
+        return 0
+    removed = 0
+    pats = tuple(patterns) if patterns is not None else tuple(f"{p}.tmp.*" for p in DiskCacheBudget._PATTERNS)
+    for pat in pats:
+        for candidate in root_dir.glob(pat):
+            if not candidate.is_file():
+                continue
+            pid = _parse_tmp_pid(candidate.name)
+            if pid is not None and not is_pid_alive(pid):
+                with suppress(OSError):
+                    candidate.unlink(missing_ok=True)
+                    removed += 1
+    return removed
+
+
 class DiskCacheBudget:
     """管理持久化 SQLite 索引与 mmap 内存镜像的磁盘总量上限 + 最小剩余空间双阈值 LRU。"""
     _TOUCH_THROTTLE_SECONDS = 60.0
@@ -356,14 +416,17 @@ class DiskCacheBudget:
     def __init__(self, root_dir: Path | None, *, max_bytes: int = 50 * 1024 * 1024 * 1024, min_free_bytes: int = 10 * 1024 * 1024 * 1024) -> None:
         self._root_dir, self._max_bytes, self._min_free_bytes = root_dir, max(64 * 1024 * 1024, int(max_bytes)), max(0, int(min_free_bytes))
         self._lock, self._last_touch, self._evictions = threading.Lock(), {}, 0
+        self._touch_lock = threading.Lock()
+        cleanup_dead_pid_temp_files(self._root_dir)
     def touch(self, path: Path) -> None:
         now, key = monotonic(), str(path)
-        with self._lock:
+        with self._touch_lock:
             if now - self._last_touch.get(key, 0.0) < self._TOUCH_THROTTLE_SECONDS:
                 return
             self._last_touch[key] = now
         with suppress(OSError):
-            os.utime(path, None)
+            st = path.stat()
+            os.utime(path, ns=(time.time_ns(), st.st_mtime_ns))
     @staticmethod
     def _group_files(primary: Path) -> list[Path]:
         text = str(primary)
@@ -385,13 +448,15 @@ class DiskCacheBudget:
                 if primary.is_file():
                     files = [p for p in self._group_files(primary) if p.is_file()]
                     with suppress(OSError):
-                        groups.append((primary.stat().st_mtime, sum(p.stat().st_size for p in files), primary, files))
+                        st = primary.stat()
+                        groups.append((max(st.st_atime, st.st_mtime), sum(p.stat().st_size for p in files), primary, files))
         return sorted(groups, key=lambda item: item[0])
     def enforce(self, *, protected: Iterable[Path] = ()) -> int:
         if self._root_dir is None or not self._root_dir.is_dir():
             return 0
         protected_resolved, evicted_groups = {p.resolve() for p in protected}, 0
         with self._lock:
+            cleanup_dead_pid_temp_files(self._root_dir)
             groups = self._scan_groups()
             total_used, free_bytes = sum(s for _, s, _, _ in groups), self._free_bytes(self._min_free_bytes + 1)
             for _, size, primary, files in groups:

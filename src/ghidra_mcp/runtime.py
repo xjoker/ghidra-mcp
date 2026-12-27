@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import inspect
@@ -63,6 +63,23 @@ def _auto_inline_outlined_enabled() -> bool:
     return os.environ.get("GHIDRA_MCP_AUTO_INLINE_OUTLINED", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+@contextmanager
+def _optional_subtransaction(program: Any, description: str) -> Iterator[None]:
+    """Open a transaction only when ``program`` is not already inside an outer transaction."""
+    get_tx = getattr(program, "getCurrentTransactionInfo", None)
+    in_tx = False
+    if callable(get_tx):
+        try:
+            in_tx = get_tx() is not None
+        except Exception:
+            in_tx = False
+    if in_tx:
+        yield
+        return
+    with program_transaction(program, description):
+        yield
+
+
 def _maybe_mark_outlined_leaf_functions(program: Any, *, max_instructions: int = 8) -> int | None:
     if not _auto_inline_outlined_enabled():
         return None
@@ -78,7 +95,7 @@ def _maybe_mark_outlined_leaf_functions(program: Any, *, max_instructions: int =
     if not callable(method):
         return None
     try:
-        with program_transaction(program, "Mark outlined leaf functions inline"):
+        with _optional_subtransaction(program, "Mark outlined leaf functions inline"):
             marked = int(method(program, int(max_instructions)))
         _LOGGER.info("OutlinedFunctionHelper 标记 %d 个 OUTLINED_FUNCTION_* 叶函数为 inline", marked)
         return marked
@@ -543,10 +560,10 @@ class GhidraRuntime:
             except Exception:
                 class _MemAdapter:
                     def getBytes(self, addr: Any, length: int) -> bytes:
-                        buf = bytearray(length)
-                        if isinstance(n := memory.getBytes(addr, buf), int) and n != length:
-                            raise RuntimeError(f"Short memory read at {addr}: expected {length}, got {n}")
-                        return bytes(buf)
+                        raw = memory_cache.read_memory_bytes_java_safe(memory, addr, length)
+                        if raw is None or len(raw) != length:
+                            raise RuntimeError(f"Short memory read at {addr}: expected {length}, got {0 if raw is None else len(raw)}")
+                        return raw
 
                 api_obj = _MemAdapter()
             memory_cache.build_or_open_memory_mirror(mirror_bin_path, _ValidatingBytesAdapter(api_obj), blocks, _unsigned_bytes).close()
@@ -741,7 +758,7 @@ class GhidraRuntime:
         eff_deadline = monotonic() + self.analysis_timeout_seconds if deadline is None else deadline
         with self._phase_monitor(deadline=eff_deadline, publish_monitor=publish_monitor, cancel_requested=cancel_requested) as monitor:
             try:
-                with program_transaction(program, "Resolve Objective-C messages (parallel)"):
+                with _optional_subtransaction(program, "Resolve Objective-C messages (parallel)"):
                     stats = resolve_fn(program, threads, monitor)
                     cancelled = (callable(is_c := getattr(monitor, "isCancelled", None)) and bool(is_c())) or (cancel_requested is not None and cancel_requested())
                     if stats is not None and not cancelled:
@@ -1003,8 +1020,13 @@ _PROGRAM_INSTANCE_LOCK = threading.RLock()
 _PROGRAM_INSTANCE_WEAK: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
 
 
-def _ensure_program_instance_id(program: Any, *, write_in_tx: bool = False) -> str:
-    """Return a stable concrete-instance UUID for ``program``, persisting into Ghidra options when in a tx."""
+def _ensure_program_instance_id(
+    program: Any,
+    *,
+    write_in_tx: bool = False,
+    persist: Callable[[], None] | None = None,
+) -> str:
+    """Return a stable concrete-instance UUID for ``program``, persisting into Ghidra options when requested."""
     if program is None:
         return "unknown"
     with _PROGRAM_INSTANCE_LOCK:
@@ -1038,15 +1060,15 @@ def _ensure_program_instance_id(program: Any, *, write_in_tx: bool = False) -> s
             except TypeError:
                 pass
         if (
-            write_in_tx
-            and persisted != resolved
+            persisted != resolved
             and opts is not None
             and callable(set_str := getattr(opts, "setString", None))
         ):
-            try:
+            if write_in_tx:
                 set_str("program_instance_id", resolved)
-            except Exception:
-                pass
+            elif persist is not None and callable(getattr(program, "startTransaction", None)):
+                with program_transaction(program, "Persist program instance id", persist=persist):
+                    set_str("program_instance_id", resolved)
         return resolved
 
 
@@ -1113,6 +1135,7 @@ class ProgramWorkspace:
         self._file_store, self._prewarm_hook, self._prewarm_cancel_hook, self._close_hook = file_store, prewarm_hook, prewarm_cancel_hook, close_hook
         self._programs: dict[str, _ProgramRecord] = {}
         self._explicitly_closed: set[str] = set()
+        self._closing_program_ids: set[str] = set()
         self._lock, self._project_locks = RLock(), ProgramLocks()
         self._cache_limits = limits = CacheLimits.from_env()
         self._max_open_programs = max(0, limits.max_open_programs if max_open_programs is None else int(max_open_programs))
@@ -1129,6 +1152,7 @@ class ProgramWorkspace:
         if self._program_idle_seconds > 0:
             self._start_program_reaper()
         self._artifact_cache = BoundedArtifactCache(max_bytes=limits.artifact_cache_max_mb * 1024 * 1024, idle_seconds=limits.artifact_idle_seconds)
+        self._decompiler_pool._reap_hooks.append(self._artifact_cache.reap_expired)
         self.disk_cache_budget = DiskCacheBudget(self.project_location, max_bytes=limits.disk_index_max_gb * 1024**3, min_free_bytes=limits.disk_min_free_gb * 1024**3)
         decompile_cache.register_disk_cache_budget(self.project_location, self.disk_cache_budget)
         self._objc_metadata_cache: dict[str, _CachedObjcMetadata] = {}
@@ -1143,6 +1167,7 @@ class ProgramWorkspace:
         self._objc_build_locks: dict[str, RLock] = {}
         self._strings_build_locks: dict[str, RLock] = {}
         self._artifact_build_locks: tuple[RLock, ...] = tuple(RLock() for _ in range(64))
+        self._artifact_inflight: dict[tuple[str, str], list[Any]] = {}
         self._objc_resolve_locks: dict[str, RLock] = {}
         self._search_index_locks: dict[str, RLock] = {}
         self._memory_mirror_locks: dict[str, RLock] = {}
@@ -1385,6 +1410,8 @@ class ProgramWorkspace:
 
     def _find_open_by_project_key(self, project_key: tuple[str, str]) -> OpenedProgram | None:
         for pid, rec in self._programs.items():
+            if pid in self._closing_program_ids:
+                continue
             if rec.project_key == project_key:
                 rec.last_used = monotonic()
                 return OpenedProgram(pid, True)
@@ -1461,6 +1488,10 @@ class ProgramWorkspace:
             )
             try:
                 if analyze:
+                    if (cur_prog := _program_of(api)) is not None and callable(getattr(cur_prog, "startTransaction", None)):
+                        with suppress(Exception):
+                            with program_transaction(cur_prog, "Persist program instance id"):
+                                _ensure_program_instance_id(cur_prog, write_in_tx=True)
                     self.runtime.save(api)
             except BaseException:
                 context.__exit__(*sys.exc_info())
@@ -1737,8 +1768,36 @@ class ProgramWorkspace:
 
     def _clear_program_state_locked(self, program_id: str) -> None:
         self._objc_pending_programs.discard(program_id)
-        for tbl in (self._objc_resolved_entries, self._seed_catalogs, self._program_image_bases, self._program_analysis_profiles, self._materialized_seed_entries):
+        for tbl in (
+            self._objc_resolved_entries,
+            self._seed_catalogs,
+            self._program_image_bases,
+            self._program_analysis_profiles,
+            self._materialized_seed_entries,
+            self._objc_build_locks,
+            self._strings_build_locks,
+            self._objc_resolve_locks,
+            self._memory_mirror_locks,
+            self._search_index_locks,
+        ):
             tbl.pop(program_id, None)
+
+    def persist_program_instance_id(self, program_id: str) -> str:
+        resolved_id = self._resolve_open_id(program_id)
+        api = self.get(resolved_id)
+        program = _program_of(api)
+        if program is None:
+            return "unknown"
+        return _ensure_program_instance_id(
+            program,
+            persist=lambda: self.save(
+                resolved_id,
+                preserve_search_index=True,
+                preserve_memory_mirror=True,
+                preserve_decompilers=True,
+                preserve_decompile_cache=True,
+            ),
+        )
 
     def close(self, program_id: str, *, evict: bool = False) -> None:
         from .tools import writes as _writes_mod
@@ -1749,34 +1808,39 @@ class ProgramWorkspace:
                 project_key = self._programs[resolved_id].project_key
             except KeyError as error:
                 raise WorkspaceError(f"程序会话不存在：{program_id}") from error
-        with self._project_locks.hold("/".join(project_key)):
+            self._closing_program_ids.add(resolved_id)
+        try:
+            with self._project_locks.hold("/".join(project_key)):
+                with self._lock:
+                    if (rec := self._programs.get(resolved_id)) is None:
+                        if evict:
+                            return
+                        raise WorkspaceError(f"程序会话不存在：{program_id}")
+                _writes_mod.flush_deferred_saves(self, resolved_id)
+                is_dirty = bool(getattr(_program_of(rec.api), "isChanged", lambda: True)())
+                if is_dirty:
+                    self.invalidate_decompile_cache(resolved_id)
+                preserve_idx = _writes_mod._cancel_deferred_save(self, resolved_id)
+                _writes_mod.cancel_deferred_saves(self, resolved_id, wait_in_flight=True)
+                if is_dirty:
+                    for key in ("strings_index", "symbols_index", "functions_index", "memory_blocks_bytes"):
+                        self._artifact_cache.pop_key((resolved_id, key))
+                    if not preserve_idx:
+                        self.invalidate_search_index(resolved_id)
+                self._invoke_prewarm_cancel(resolved_id)
+                self._invalidate_objc_caches(resolved_id, refresh_objc_state=False)
+                if is_dirty:
+                    self.runtime.save(rec.api)
+                with self._lock:
+                    del self._programs[resolved_id]
+                    if not evict:
+                        self._explicitly_closed.add(resolved_id)
+                    self._clear_program_state_locked(resolved_id)
+                self._invoke_close_hook(resolved_id)
+                rec.context.__exit__(None, None, None)
+        finally:
             with self._lock:
-                if (rec := self._programs.get(resolved_id)) is None:
-                    if evict:
-                        return
-                    raise WorkspaceError(f"程序会话不存在：{program_id}")
-            _writes_mod.flush_deferred_saves(self, resolved_id)
-            is_dirty = bool(getattr(_program_of(rec.api), "isChanged", lambda: True)())
-            if is_dirty:
-                self.invalidate_decompile_cache(resolved_id)
-            preserve_idx = _writes_mod._cancel_deferred_save(self, resolved_id)
-            _writes_mod.cancel_deferred_saves(self, resolved_id, wait_in_flight=True)
-            if is_dirty:
-                for key in ("strings_index", "symbols_index", "functions_index", "memory_blocks_bytes"):
-                    self._artifact_cache.pop_key((resolved_id, key))
-                if not preserve_idx:
-                    self.invalidate_search_index(resolved_id)
-            self._invoke_prewarm_cancel(resolved_id)
-            self._invalidate_objc_caches(resolved_id, refresh_objc_state=False)
-            if is_dirty:
-                self.runtime.save(rec.api)
-            with self._lock:
-                del self._programs[resolved_id]
-                if not evict:
-                    self._explicitly_closed.add(resolved_id)
-                self._clear_program_state_locked(resolved_id)
-            self._invoke_close_hook(resolved_id)
-            rec.context.__exit__(None, None, None)
+                self._closing_program_ids.discard(resolved_id)
 
     @staticmethod
     def _measure_path_bytes(target: Path) -> int:
@@ -1927,8 +1991,7 @@ class ProgramWorkspace:
         with self._lock:
             cached = self._objc_metadata_cache.pop(program_id, None)
             self._objc_resolve_skipped.discard(program_id)
-            for tbl in (self._objc_resolved_entries, self._objc_build_locks, self._strings_build_locks, self._objc_resolve_locks, self._memory_mirror_locks):
-                tbl.pop(program_id, None)
+            self._objc_resolved_entries.pop(program_id, None)
             record = self._programs.get(program_id) if refresh_objc_state else None
         if cached is not None:
             try:
@@ -2211,16 +2274,22 @@ class ProgramWorkspace:
         program_id = self._resolve_open_id(program_id)
         if (bin_path := self.memory_mirror_path(program_id)) is None:
             return None
+
+        def _existing() -> memory_cache.MemoryMirror | None:
+            with self._lock:
+                ex = self._memory_mirrors.get(program_id)
+            if ex is None or not ex.bin_path.is_file():
+                return None
+            self.disk_cache_budget.touch(bin_path)
+            return ex
+
+        if (ex := _existing()) is not None:
+            return ex
         with self._lock:
-            if (ex := self._memory_mirrors.get(program_id)) is not None and ex.bin_path.is_file():
-                self.disk_cache_budget.touch(bin_path)
-                return ex
             mirror_lock = self._memory_mirror_locks.setdefault(program_id, RLock())
         with mirror_lock:
-            with self._lock:
-                if (ex := self._memory_mirrors.get(program_id)) is not None and ex.bin_path.is_file():
-                    self.disk_cache_budget.touch(bin_path)
-                    return ex
+            if (ex := _existing()) is not None:
+                return ex
             if (mirror := opener(bin_path)) is None:
                 return None
             with self._lock:
@@ -2243,10 +2312,28 @@ class ProgramWorkspace:
         return bin_path.is_file() and memory_cache._meta_path_for(bin_path).is_file()
 
     def get_memory_mirror(self, program_id: str, api: Any, blocks: list[Any], unsigned_bytes_fn: Any) -> memory_cache.MemoryMirror | None:
-        return self._load_memory_mirror(program_id, lambda p: memory_cache.build_or_open_memory_mirror(p, api, blocks, unsigned_bytes_fn, disk_budget=self.disk_cache_budget))
+        return self._load_memory_mirror(
+            program_id,
+            lambda p: memory_cache.build_or_open_memory_mirror(
+                p, api, blocks, unsigned_bytes_fn,
+                disk_budget=self.disk_cache_budget,
+                protected_paths=self.active_disk_cache_paths,
+            ),
+        )
+
+    def mark_memory_mirror_dirty(self, program_id: str) -> None:
+        program_id = self._resolve_open_id(program_id)
+        if (bin_path := self.memory_mirror_path(program_id)) is not None and bin_path.is_file():
+            memory_cache.mark_memory_mirror_dirty(bin_path)
+
+    def clear_memory_mirror_dirty(self, program_id: str) -> None:
+        program_id = self._resolve_open_id(program_id)
+        if (bin_path := self.memory_mirror_path(program_id)) is not None:
+            memory_cache.clear_memory_mirror_dirty(bin_path)
 
     def patch_memory_mirror(self, program_id: str, block_start_text: str, offset_in_block: int, data: bytes) -> bool:
         program_id = self._resolve_open_id(program_id)
+        self._artifact_cache.clear_prefix(program_id, "const_prop_index:")
         if (bin_path := self.memory_mirror_path(program_id)) is None or not bin_path.is_file():
             return True
         with self._lock:
@@ -2265,7 +2352,8 @@ class ProgramWorkspace:
         search_index.bump_program_generation(program_id)
         if (path := self.search_index_path(program_id)) is not None:
             with self.search_index_lock(program_id):
-                for sfx in ("", "-wal", "-shm"):
+                search_index.invalidate_index(path)
+                for sfx in ("-wal", "-shm", ""):
                     try:
                         Path(f"{path}{sfx}").unlink(missing_ok=True)
                     except OSError:
@@ -2296,12 +2384,27 @@ class ProgramWorkspace:
             "disk_cache": self.disk_cache_budget.stats(),
         }
 
+    @contextmanager
+    def _artifact_key_lock(self, key: tuple[str, str]) -> Iterator[None]:
+        stripe = self._artifact_build_locks[hash(key) % len(self._artifact_build_locks)]
+        with stripe:
+            slot = self._artifact_inflight.setdefault(key, [RLock(), 0])
+            slot[1] += 1
+        try:
+            with slot[0]:
+                yield
+        finally:
+            with stripe:
+                slot[1] -= 1
+                if slot[1] == 0:
+                    self._artifact_inflight.pop(key, None)
+
     def cached_artifact(self, program_id: str, key: str, loader: Callable[[], Any]) -> Any:
         program_id = self._resolve_open_id(program_id)
         cache_key = (program_id, key)
         if (res := self._artifact_cache.get(cache_key))[0]:
             return res[1]
-        with self._artifact_build_locks[hash(cache_key) % len(self._artifact_build_locks)]:
+        with self._artifact_key_lock(cache_key):
             if (res := self._artifact_cache.get(cache_key))[0]:
                 return res[1]
             value = loader()
@@ -2362,13 +2465,34 @@ class ProgramWorkspace:
             self.invalidate_memory_mirror(program_id)
         self.runtime.save(api)
 
-    def save_after_rename(self, program_id: str, *, address: str, old_name: str, new_name: str, is_function: bool) -> None:
+    def save_after_rename(
+        self,
+        program_id: str,
+        *,
+        address: str,
+        old_name: str,
+        new_name: str,
+        is_function: bool,
+        signature: str | None = None,
+    ) -> None:
         program_id = self.resolve_program_id(program_id, include_restorable=True)
         synced = True
+        mutated_index = False
         if (db_path := self.search_index_path(program_id)) is not None and db_path.is_file():
             with self.search_index_lock(program_id):
-                synced = search_index.update_function_name(db_path, address, new_name) if is_function else search_index.update_symbol_name(db_path, address, old_name, new_name)
-        self.save(program_id, preserve_search_index=synced, preserve_memory_mirror=True)
+                synced = (
+                    search_index.update_function_name(db_path, address, new_name, signature=signature)
+                    if is_function
+                    else search_index.update_symbol_name(db_path, address, old_name, new_name)
+                )
+                mutated_index = True
+        try:
+            self.save(program_id, preserve_search_index=synced, preserve_memory_mirror=True)
+        except BaseException:
+            if mutated_index:
+                with suppress(Exception):
+                    self.invalidate_search_index(program_id)
+            raise
 
     def analyze(self, program_id: str, *, plan: AnalysisPlan | None = None) -> None:
         program_id = self.resolve_program_id(program_id, include_restorable=True)

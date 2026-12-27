@@ -449,7 +449,6 @@ def _eval_res(indices: set[int]) -> Any:
         bcf_dead_dst=None,
         bcf_dead_cond=None,
         bcf_guard_addr=None,
-        bcf_cond_result=None,
     )
 
 

@@ -302,15 +302,23 @@ def test_function_signature_set_invalidates_search_index_on_rename(setup) -> Non
     workspace.save = tracking_save
     patch.setattr(reverse, "_parse_signature", lambda program, function, text: ("parsed", text))
 
-    # 1) Same name -> preserve_search_index=True
+    # 1) Same name and unchanged signature -> preserve_search_index=True
+    def apply_noop(program: Any, entry: Any, definition: Any) -> None:
+        pass
+
+    patch.setattr(reverse, "_apply_signature", apply_noop)
+    tools["function_signature_set"].handler("p", "400010", workspace.api.function.prototype)
+    assert save_calls[-1][1]["preserve_search_index"] is True
+
+    # 2) Same name but changed signature -> preserve_search_index=False (M8: avoid stale stored signature)
     def apply_same_name(program: Any, entry: Any, definition: Any) -> None:
         workspace.api.function.prototype = "long old_name(char * pin)"
 
     patch.setattr(reverse, "_apply_signature", apply_same_name)
     tools["function_signature_set"].handler("p", "400010", "long old_name(char *pin)")
-    assert save_calls[-1][1]["preserve_search_index"] is True
+    assert save_calls[-1][1]["preserve_search_index"] is False
 
-    # 2) Renamed -> preserve_search_index=False
+    # 3) Renamed -> preserve_search_index=False
     def apply_rename(program: Any, entry: Any, definition: Any) -> None:
         workspace.api.function.name = "checkPin"
         workspace.api.function.prototype = "long checkPin(char * pin)"

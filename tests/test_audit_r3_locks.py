@@ -861,8 +861,10 @@ def test_n2_live_read_failure_or_mismatch_never_marks_existing_applied_op_revert
 
         revert_patch(program_id=pid, op_id=op2_id)
         assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("beef")
-        revert_patch(program_id=pid, op_id=op1_id)
-        assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("aabb")
+        # Strict live-byte check (r4/TLA+): reverting op1 MUST NOT overwrite manual edit "beef"
+        with pytest.raises(PatchJournalError):
+            revert_patch(program_id=pid, op_id=op1_id)
+        assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("beef")
     finally:
         workspace.close_all()
 

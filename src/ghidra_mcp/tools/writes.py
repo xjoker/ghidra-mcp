@@ -1,7 +1,7 @@
 """函数、符号和注释的事务写工具。"""
 
 import base64
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import re
 import threading
@@ -1487,8 +1487,12 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
             for item in items:
                 if isinstance(item, dict):
-                    if str(item.get("status") or "").strip().lower() in {"bcf_pruned", "unknown"}:
+                    item_status = str(item.get("status") or "").strip().lower()
+                    if item_status == "bcf_pruned":
                         skipped_pruned += 1
+                        continue
+                    if item_status == "unknown":
+                        skipped_unresolved += 1
                         continue
                     if item.get("advisory") is True:
                         skipped_advisory += 1

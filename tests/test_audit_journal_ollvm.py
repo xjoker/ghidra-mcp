@@ -12,8 +12,7 @@ from typing import Any
 import httpx
 import pytest
 
-from ghidra_mcp import arm64_imm, const_prop, falsify, ollvm_radar, ollvm_strip, search_index, xref_cache
-from ghidra_mcp.memory_cache import MappedBlockMeta, MemoryMirror
+from ghidra_mcp import arm64_imm, const_prop, falsify, ollvm_radar, ollvm_strip, xref_cache
 from ghidra_mcp.ollvm_radar import _ProvedGuardInt
 from ghidra_mcp.ollvm_strip import BasicBlockNode, InstructionNode, simplify_linear_mba, strip_ollvm_cfg
 from ghidra_mcp.patch_journal import PatchJournalError, get_patch_journal
@@ -474,5 +473,7 @@ def test_triage_client_no_retry_after_200_and_resilient_parsing() -> None:
     text = 'data: {bad\n\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\n'
     assert _parse_rpc_payload(text, expected_id=1, content_type="text/event-stream")["id"] == 1
 
-    bad = lambda _m: httpx.Response(200, headers={"content-type": "application/json"}, text="{bad")
-    assert "decompile" in asyncio.run(_triage_client(bad).list_tools())
+    def _bad(_m: dict[str, Any]) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "application/json"}, text="{bad")
+
+    assert "decompile" in asyncio.run(_triage_client(_bad).list_tools())

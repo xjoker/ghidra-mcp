@@ -35,9 +35,35 @@ import time
 from typing import Any
 import zlib
 
-from .audit_log import audit_sandbox_execution, record_sandbox_step_audit
-from .observability import record_sandbox_stats, span as obs_span
 from .tools._address import ToolInputError
+
+
+def audit_sandbox_execution() -> Any:
+    """Lazy parent-only wrapper for ``audit_log.audit_sandbox_execution``."""
+    from .audit_log import audit_sandbox_execution as _fn
+
+    return _fn()
+
+
+def record_sandbox_step_audit(**kwargs: Any) -> None:
+    """Lazy parent-only wrapper for ``audit_log.record_sandbox_step_audit``."""
+    from .audit_log import record_sandbox_step_audit as _fn
+
+    _fn(**kwargs)
+
+
+def record_sandbox_stats(steps: int, sub_calls: int) -> None:
+    """Lazy parent-only wrapper for ``observability.record_sandbox_stats``."""
+    from .observability import record_sandbox_stats as _fn
+
+    _fn(steps, sub_calls)
+
+
+def obs_span(name: str, *args: Any, **kwargs: Any) -> Any:
+    """Lazy parent-only wrapper for ``observability.span``."""
+    from .observability import span as _fn
+
+    return _fn(name, *args, **kwargs)
 
 try:
     from re import _parser as _re_parser  # type: ignore[attr-defined]
@@ -52,6 +78,8 @@ class SandboxLimits:
     max_output_chars: int = 32_000
     max_collection_items: int = 50_000
     max_result_bytes: int = 128_000
+    max_memory_bytes: int = 512 * 1024 * 1024
+    max_parallel_workers: int = 8
 
 
 _STRUCTURED_ERROR_STATUSES: frozenset[str] = frozenset({
@@ -848,7 +876,7 @@ class _ApiCallable:
                     if should_prepend:
                         args = (default_pid, *args)
         effective_kwargs = self._translate_kwargs(args, kwargs)
-        if self._accepted_params:
+        if not self._evaluator._is_worker and self._accepted_params:
             pos_bound = set(self._positional_params[: len(args)])
             if "cancel_event" in self._accepted_params and "cancel_event" not in pos_bound:
                 effective_kwargs = {**effective_kwargs, "cancel_event": current_sandbox_cancel_event() or self._evaluator._cancel_event}
@@ -887,14 +915,15 @@ class _ApiCallable:
             raise
         finally:
             self._evaluator.record_api_call(self.name, (time.monotonic() - t0) * 1000.0)
-            record_sandbox_step_audit(
-                step_index=step_idx, tool=self.name, started_at=wall_start, ended_at=time.time(),
-                args=args, kwargs=effective_kwargs,
-                output=None if out_exc is not None else result,
-                status=step_status,
-                error_type=step_error_type,
-                error_message=step_error_message,
-            )
+            if not self._evaluator._is_worker:
+                record_sandbox_step_audit(
+                    step_index=step_idx, tool=self.name, started_at=wall_start, ended_at=time.time(),
+                    args=args, kwargs=effective_kwargs,
+                    output=None if out_exc is not None else result,
+                    status=step_status,
+                    error_type=step_error_type,
+                    error_message=step_error_message,
+                )
         if short_name in _WRITE_SUB_TOOLS and effective_kwargs.get("dry_run") is not True:
             if not (isinstance(result, Mapping) and result.get("ok") is False):
                 self._evaluator.record_committed_write(self.name, args, effective_kwargs)
@@ -1656,9 +1685,23 @@ class _SandboxEvaluator:
         parallel_workers: int, limits: SandboxLimits,
         extra_namespaces: Mapping[str, Mapping[str, Callable[..., Any]]] | None = None,
         program_id: str | None = None,
+        is_worker: bool = False,
+        baseline_rss: int = 0,
+        rss_probe: Callable[[], int] | None = None,
+        batch_cancel_callback: Callable[[int], None] | None = None,
+        audit_step_callback: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> None:
         self.limits = limits
-        self.parallel_workers = max(1, min(int(parallel_workers), 16))
+        self.parallel_workers = max(1, min(int(parallel_workers), int(limits.max_parallel_workers), 16))
+        self._is_worker = bool(is_worker)
+        self._baseline_rss = int(baseline_rss)
+        self._rss_probe = rss_probe
+        self._batch_cancel_callback = batch_cancel_callback
+        self._audit_step_callback = audit_step_callback
+        self._alloc_bytes_charged = 0
+        self._rss_check_stride = min(8 * 1024 * 1024, max(1024 * 1024, int(limits.max_memory_bytes) // 4))
+        self._alloc_next_rss_check = self._rss_check_stride
+        self._batch_id_seq = 0
         self._max_str_chars = max(limits.max_output_chars * 4, limits.max_collection_items, 65_536)
         self._lock, self._thread_local = threading.Lock(), threading.local()
         self._source_lines: list[str] | None = None
@@ -1892,6 +1935,9 @@ class _SandboxEvaluator:
                     t0, wall_start, step_idx = time.monotonic(), time.time(), self.steps
                     out: list[bytes | None] = []
                     total_read, err_exc = 0, None
+                    prev_suppress = getattr(self._thread_local, "suppress_rpc_audit", False)
+                    if self._is_worker:
+                        self._thread_local.suppress_rpc_audit = True
                     try:
                         for addr_str, length in slots:
                             self.check_cancelled()
@@ -1919,15 +1965,35 @@ class _SandboxEvaluator:
                         self.record_sub_error("ghidra.memory_read_batch", type(exc).__name__, str(exc))
                         raise
                     finally:
-                        self.record_api_call("ghidra.memory_read_batch", (time.monotonic() - t0) * 1000.0)
-                        record_sandbox_step_audit(
-                            step_index=step_idx, tool="ghidra.memory_read_batch",
-                            started_at=wall_start, ended_at=time.time(), args=(program_id,), kwargs=audit_kw,
-                            output=None if err_exc else {"count": len(out), "total_bytes": total_read},
-                            status="error" if err_exc else "ok",
-                            error_type=type(err_exc).__name__ if err_exc else None,
-                            error_message=str(err_exc) if err_exc else None,
-                        )
+                        if self._is_worker:
+                            self._thread_local.suppress_rpc_audit = prev_suppress
+                        elapsed_ms = (time.monotonic() - t0) * 1000.0
+                        self.record_api_call("ghidra.memory_read_batch", elapsed_ms)
+                        ended_at = time.time()
+                        if self._is_worker:
+                            if self._audit_step_callback is not None:
+                                self._audit_step_callback({
+                                    "step_index": step_idx,
+                                    "tool": "ghidra.memory_read_batch",
+                                    "started_at": wall_start,
+                                    "ended_at": ended_at,
+                                    "elapsed_ms": elapsed_ms,
+                                    "args": [program_id],
+                                    "kwargs": audit_kw,
+                                    "output": None if err_exc else {"count": len(out), "total_bytes": total_read},
+                                    "status": "error" if err_exc else "ok",
+                                    "error_type": type(err_exc).__name__ if err_exc else None,
+                                    "error_message": str(err_exc) if err_exc else None,
+                                })
+                        else:
+                            record_sandbox_step_audit(
+                                step_index=step_idx, tool="ghidra.memory_read_batch",
+                                started_at=wall_start, ended_at=ended_at, args=(program_id,), kwargs=audit_kw,
+                                output=None if err_exc else {"count": len(out), "total_bytes": total_read},
+                                status="error" if err_exc else "ok",
+                                error_type=type(err_exc).__name__ if err_exc else None,
+                                error_message=str(err_exc) if err_exc else None,
+                            )
                     return out
                 aliases["memory_read_batch"] = _SafeBuiltin("ghidra.memory_read_batch", _ghidra_memory_read_batch)
 
@@ -2441,9 +2507,25 @@ class _SandboxEvaluator:
         if time.monotonic() > self._deadline:
             self._cancel_event.set()
             raise self._make_timeout_error()
+
+    def _charge_memory(self, approx_bytes: int) -> None:
+        if approx_bytes <= 0:
+            return
+        self._alloc_bytes_charged += approx_bytes
+        if self._alloc_bytes_charged >= self._alloc_next_rss_check:
+            self._alloc_next_rss_check = self._alloc_bytes_charged + self._rss_check_stride
+            if self._rss_probe is not None:
+                rss = self._rss_probe()
+                if rss > 0 and (rss - self._baseline_rss) > self.limits.max_memory_bytes:
+                    raise SandboxError(
+                        f"Sandbox memory limit exceeded (rss_delta={rss - self._baseline_rss} bytes > max_memory_bytes={self.limits.max_memory_bytes})"
+                    )
+
     def _check_collection_size(self, count: int) -> None:
         if count > self.limits.max_collection_items:
             raise SandboxError(f"Collection size {count} exceeds max_collection_items ({self.limits.max_collection_items})")
+        self._charge_memory(count * 8)
+
     def _check_str_size(self, length: int) -> None:
         if length > self._max_str_chars:
             raise SandboxError(
@@ -2451,12 +2533,16 @@ class _SandboxEvaluator:
                 "Hint: for binary/hex buffers >64 KB, use ghidra.memory_read_bytes(program_id, addr, length) "
                 "or bytes(ghidra.memory_read(...)) / bytes.fromhex(res['hex']) to work with raw bytes (up to 1 MiB)."
             )
+        self._charge_memory(length)
+
     def _checked_str(self, val: Any) -> Any:
         self._check_str_size(len(val))
         return val
+
     def _check_bytes_size(self, length: int) -> None:
         if length > _MAX_MEMORY_READ_BYTES:
             raise SandboxError(f"Bytes length {length} exceeds maximum allowed ({_MAX_MEMORY_READ_BYTES})")
+        self._charge_memory(length)
     def _check_regex_input(self, text: Any, *, check_type: bool = False) -> None:
         if check_type and not isinstance(text, str):
             raise TypeError("regex method expects a string")
@@ -3110,10 +3196,27 @@ class _SandboxEvaluator:
                 return []
             with self._lock:
                 self._used_parallel = True
-            workers = max(1, min(int(max_workers), self.parallel_workers, 16, _SANDBOX_POOL_MAX_WORKERS, len(item_list)))
+                self._batch_id_seq += 1
+                batch_id = self._batch_id_seq
+            workers = max(
+                1,
+                min(
+                    int(max_workers),
+                    self.parallel_workers,
+                    int(self.limits.max_parallel_workers),
+                    16,
+                    _SANDBOX_POOL_MAX_WORKERS,
+                    len(item_list),
+                ),
+            )
             results: list[Any] = [None] * len(item_list)
             cancel_event = threading.Event()
             trigger_exc: list[BaseException] = []
+
+            def _notify_batch_cancel() -> None:
+                cancel_event.set()
+                if self._batch_cancel_callback is not None:
+                    self._batch_cancel_callback(batch_id)
 
             def _run_one(item: Any) -> Any:
                 if cancel_event.is_set() or self._cancel_event.is_set():
@@ -3122,8 +3225,10 @@ class _SandboxEvaluator:
                 self.check_timeout()
                 prev = getattr(self._thread_local, "in_parallel_worker", False)
                 prev_cancels = getattr(self._thread_local, "parallel_cancel_events", ())
+                prev_batches = getattr(self._thread_local, "parallel_batch_ids", ())
                 self._thread_local.in_parallel_worker = True
                 self._thread_local.parallel_cancel_events = (*prev_cancels, cancel_event)
+                self._thread_local.parallel_batch_ids = (*prev_batches, batch_id)
                 prev_ctx_events = _SANDBOX_CANCEL_EVENTS.get()
                 ctx_tok = _SANDBOX_CANCEL_EVENTS.set((*prev_ctx_events, cancel_event))
                 try:
@@ -3135,7 +3240,7 @@ class _SandboxEvaluator:
                     with self._lock:
                         if not trigger_exc:
                             trigger_exc.append(exc)
-                    cancel_event.set()
+                    _notify_batch_cancel()
                     raise
                 except Exception as exc:
                     if ignore_errors:
@@ -3143,17 +3248,26 @@ class _SandboxEvaluator:
                     with self._lock:
                         if not trigger_exc:
                             trigger_exc.append(exc)
-                    cancel_event.set()
+                    _notify_batch_cancel()
                     raise
                 finally:
                     _SANDBOX_CANCEL_EVENTS.reset(ctx_tok)
                     self._thread_local.in_parallel_worker = prev
                     self._thread_local.parallel_cancel_events = prev_cancels
+                    self._thread_local.parallel_batch_ids = prev_batches
 
             if workers == 1 or getattr(self._thread_local, "in_parallel_worker", False):
                 return [_run_one(item) for item in item_list]
             self.check_timeout()
-            pool, in_flight, next_idx, total = _get_sandbox_pool(), {}, 0, len(item_list)
+            local_pool: ThreadPoolExecutor | None = (
+                ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ghidra-sandbox-w")
+                if self._is_worker
+                else None
+            )
+            pool = local_pool if local_pool is not None else _get_sandbox_pool()
+            in_flight: dict[Any, int] = {}
+            next_idx, total = 0, len(item_list)
+            had_error = False
 
             def _fill() -> None:
                 nonlocal next_idx
@@ -3166,10 +3280,12 @@ class _SandboxEvaluator:
                 while in_flight:
                     if (rem := self._deadline - time.monotonic()) <= 0.0:
                         self._cancel_event.set()
+                        _notify_batch_cancel()
                         raise self._make_timeout_error()
                     done, _ = futures_wait(in_flight, timeout=rem, return_when=FIRST_COMPLETED)
                     if not done:
                         self._cancel_event.set()
+                        _notify_batch_cancel()
                         raise self._make_timeout_error()
                     saw_cancel: _ParallelCancelledError | None = None
                     for fut in done:
@@ -3180,7 +3296,7 @@ class _SandboxEvaluator:
                             if saw_cancel is None:
                                 saw_cancel = cexc
                         except BaseException:
-                            cancel_event.set()
+                            _notify_batch_cancel()
                             raise
                     if saw_cancel is not None:
                         with self._lock:
@@ -3188,7 +3304,8 @@ class _SandboxEvaluator:
                         raise real_exc if real_exc is not None else saw_cancel
                     _fill()
             except BaseException as exc:
-                cancel_event.set()
+                had_error = True
+                _notify_batch_cancel()
                 if isinstance(exc, SandboxTimeoutError):
                     self._cancel_event.set()
                 still_running = []
@@ -3202,6 +3319,9 @@ class _SandboxEvaluator:
                         exc.active_workers = len(not_done)
                         exc.detail["active_workers"] = len(not_done)
                 raise
+            finally:
+                if local_pool is not None:
+                    local_pool.shutdown(wait=not had_error, cancel_futures=had_error)
             return results
 
         def _safe_bytes_fromhex(hex_str: str) -> bytes:
@@ -4510,6 +4630,7 @@ def execute_sandbox_script(
     limits: SandboxLimits | None = None,
     extra_namespaces: Mapping[str, Mapping[str, Callable[..., Any]]] | None = None,
     program_id: str | None = None,
+    isolate_process: bool | None = None,
 ) -> dict[str, Any]:
     """Parse, statically validate, and execute ``code`` inside the AST sandbox."""
     if not isinstance(code, str):
@@ -4529,6 +4650,26 @@ def execute_sandbox_script(
     for ns_name, ns_api in (("wasm", wasm_api), ("js", js_api)):
         if ns_api:
             effective_extra = {ns_name: ns_api} if effective_extra is None else {ns_name: ns_api, **effective_extra}
+
+    if isolate_process is not None:
+        use_isolate = bool(isolate_process)
+    else:
+        raw_iso = os.environ.get("GHIDRA_MCP_SANDBOX_ISOLATE", "1").strip().lower()
+        use_isolate = raw_iso not in {"0", "false", "no", "off"}
+
+    if use_isolate:
+        from .sandbox_worker import execute_isolated_sandbox_script
+
+        return execute_isolated_sandbox_script(
+            code,
+            ghidra_api=ghidra_api,
+            triage_api=triage_api,
+            api_docs=api_docs,
+            parallel_workers=parallel_workers,
+            limits=effective_limits,
+            extra_namespaces=effective_extra,
+            program_id=program_id,
+        )
 
     evaluator = _SandboxEvaluator(
         ghidra_api=ghidra_api, triage_api=triage_api, api_docs=api_docs,

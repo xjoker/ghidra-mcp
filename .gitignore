@@ -16,3 +16,4 @@ bench-results/
 HANDOFF.md
 sidecar/unidbg/target/
 sidecar/unidbg/unidbg-upstream.tar.gz
+scratch/
